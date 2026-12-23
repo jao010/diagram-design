@@ -158,5 +158,103 @@ class ExportDrawioCliTests(TempDirTestCase):
         self.assertEqual(len(document.findall("diagram")), 1)
 
 
+CSS_REFUSAL = "CSS-styled diagrams are not supported by the draw.io export yet"
+
+
+class ExportDrawioGateTests(TempDirTestCase):
+    def assert_refused(self, html: str, message: str) -> None:
+        code, _, err, out = self.export(html)
+        self.assertEqual(code, 2, err)
+        self.assertIn(message, err)
+        self.assertNotIn("Traceback", err)
+        self.assertFalse(out.exists())
+
+    def test_class_styled_examples_are_refused(self) -> None:
+        for name in ("example-data-flow.html", "example-process.html"):
+            with self.subTest(name=name):
+                code, _, err = run(str(ASSETS / name), str(self.tmp / f"{name}.drawio"))
+                self.assertEqual(code, 2)
+                self.assertIn(f"{name}: {CSS_REFUSAL}", err)
+
+    def test_page_rule_targeting_svg_text_is_refused(self) -> None:
+        svg = '<svg viewBox="0 0 10 10"><text x="1" y="5">a</text></svg>'
+        self.assert_refused(page(svg, "<style>svg text { fill: red; }</style>"), CSS_REFUSAL)
+
+    def test_root_rule_painting_beyond_color_and_font_is_refused(self) -> None:
+        self.assert_refused(page(MINIMAL_SVG, "<style>svg { fill: red; }</style>"), CSS_REFUSAL)
+
+    def test_svg_local_style_element_is_refused(self) -> None:
+        svg = '<svg viewBox="0 0 10 10"><style>rect { fill: red; }</style><rect width="2" height="2"/></svg>'
+        self.assert_refused(page(svg), CSS_REFUSAL)
+
+    def test_inline_paint_style_on_element_is_refused(self) -> None:
+        svg = '<svg viewBox="0 0 10 10"><rect width="2" height="2" style="fill: red"/></svg>'
+        self.assert_refused(page(svg), CSS_REFUSAL)
+
+    def test_class_on_any_element_is_refused(self) -> None:
+        svg = '<svg viewBox="0 0 10 10"><rect class="node" width="2" height="2"/></svg>'
+        self.assert_refused(page(svg), CSS_REFUSAL)
+
+    def test_inherited_paint_on_an_ancestor_is_refused(self) -> None:
+        html = page(f'<div class="frame">{MINIMAL_SVG}</div>', "<style>.frame { stroke: red; }</style>")
+        self.assert_refused(html, CSS_REFUSAL)
+
+    def test_universal_paint_rule_is_refused(self) -> None:
+        self.assert_refused(page(MINIMAL_SVG, "<style>* { opacity: 0.5; }</style>"), CSS_REFUSAL)
+
+    def test_root_layout_style_page_chrome_and_tokens_pass(self) -> None:
+        svg = MINIMAL_SVG.replace("<svg ", '<svg style="min-width:1280px" ', 1)
+        head = (
+            "<style>:root { --ink: #2d3142; --font: 'Geist', sans-serif; }"
+            " body { color: var(--ink); font-family: var(--font); background: #f5f5f5; }"
+            " .header-eyebrow { font-size: 10px; } .container { margin: 0 auto; }"
+            " code { font-family: monospace; } svg { width: 100%; display: block; }</style>"
+        )
+        code, _, err, out = self.export(page(svg, head))
+        self.assertEqual(code, 0, err)
+        self.assertTrue(out.exists())
+
+    def test_icons_are_refused(self) -> None:
+        for inner in (
+            '<use href="#i"/>',
+            '<image href="x.png" width="1" height="1"/>',
+            '<svg viewBox="0 0 1 1"><rect width="1" height="1"/></svg>',
+            "<foreignObject width='1' height='1'></foreignObject>",
+        ):
+            with self.subTest(inner=inner):
+                self.assert_refused(
+                    page(f'<svg viewBox="0 0 10 10">{inner}</svg>'),
+                    "icons (<use>, <image>, nested <svg>, <foreignObject>) are not supported",
+                )
+
+    def test_non_translate_transforms_are_refused(self) -> None:
+        for transform in ("rotate(10)", "scale(2)", "matrix(1 0 0 1 0 0)", "skewX(5)", "translate(1 2) rotate(3)"):
+            with self.subTest(transform=transform):
+                svg = f'<svg viewBox="0 0 10 10"><g transform="{transform}"><rect width="1" height="1"/></g></svg>'
+                self.assert_refused(page(svg), f"transform '{transform}' is not supported; only translate() is")
+
+    def test_translate_transforms_pass(self) -> None:
+        svg = '<svg viewBox="0 0 10 10"><g transform="translate(24 96)"><g transform="translate(1,2)"><rect width="1" height="1"/></g></g></svg>'
+        code, _, err, _ = self.export(page(svg))
+        self.assertEqual(code, 0, err)
+
+    def test_non_finite_and_huge_numbers_are_refused(self) -> None:
+        for value in ("1e400", "nan", "inf", "-inf", "1000001", "abc"):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(H.DrawioExportError, "non-finite or out-of-range number"):
+                    H.number(value)
+
+    def test_number_accepts_px_and_default(self) -> None:
+        self.assertEqual(H.number("12.5px"), 12.5)
+        self.assertEqual(H.number(None, 3.0), 3.0)
+        self.assertEqual(H.number("-1e6"), -1_000_000)
+
+    def test_css_gate_tracks_export_svg_helpers(self) -> None:
+        export_svg = H.load_export_svg()
+        for name in ("html_tokens", "_html_css_rules", "selector_list_parts", "_rewrite_start_tags"):
+            with self.subTest(name=name):
+                self.assertTrue(callable(getattr(export_svg, name, None)))
+
+
 if __name__ == "__main__":
     unittest.main()
