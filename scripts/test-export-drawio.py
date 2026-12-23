@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import re
 import shutil
 import sys
 import tempfile
@@ -376,6 +377,154 @@ class ExportDrawioCollectTests(unittest.TestCase):
         self.assertEqual((circle.kind, circle.x, circle.y, circle.w, circle.h), ("ellipse", 46, 46, 8, 8))
         self.assertEqual((polygon.kind, polygon.x, polygon.w), ("polygon", 400, 200))
         self.assertEqual(len(polygon.points), 4)
+
+
+PAPER = '<rect width="100%" height="100%" fill="#f5f5f5"/>'
+MONO = "font-family=\"'Geist Mono', monospace\" font-size=\"8\""
+
+
+def node_svg(x: int, y: int, w: int = 176, h: int = 64, title: str = "Node", tag: str | None = None) -> str:
+    cx = x + w // 2
+    tag_svg = ""
+    if tag:
+        tag_svg = (f'<rect x="{x + 8}" y="{y + 8}" width="28" height="12" rx="2" fill="none" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>'
+                   f'<text x="{x + 22}" y="{y + 17}" fill="#2d3142" {MONO} text-anchor="middle">{tag}</text>')
+    return (f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="6" fill="#f5f5f5"/>'
+            f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>'
+            + tag_svg +
+            f'<text x="{cx}" y="{y + 36}" fill="#2d3142" font-size="12" font-weight="600" text-anchor="middle">{title}</text>'
+            f'<text x="{cx}" y="{y + 52}" fill="#4f5d75" {MONO} text-anchor="middle">sub</text>')
+
+
+def pill_svg(x: int, y: int, w: int, text: str) -> str:
+    return (f'<rect x="{x}" y="{y}" width="{w}" height="12" rx="2" fill="#f5f5f5"/>'
+            f'<text x="{x + w // 2}" y="{y + 9}" fill="#4f5d75" {MONO} text-anchor="middle">{text}</text>')
+
+
+def layout(body: str, width: int = 1280, height: int = 720):
+    return H.classify(scene(f'<svg viewBox="0 0 {width} {height}">{ARROW_DEFS}{PAPER}{body}</svg>'))
+
+
+def label_texts(items) -> list[str]:
+    return [text.lines[0].text for text in items]
+
+
+class ExportDrawioClassifyTests(unittest.TestCase):
+    def test_paper_is_first_full_canvas_fill(self) -> None:
+        source = (ASSETS / "example-architecture-dark.html").read_text(encoding="utf-8")
+        expected = re.search(r'<rect[^>]*width="100%"[^>]*fill="([^"]+)"', source).group(1)
+        result = H.classify(H.collect(H.parse_svg(H.extract_live_svgs(source)[0])))
+        self.assertEqual(result.paper, expected)
+        self.assertEqual(result.background[0].paint.fill, expected)
+
+    def test_node_mask_is_dropped_and_pill_becomes_label_background(self) -> None:
+        result = layout(node_svg(40, 40) + node_svg(400, 40)
+                        + '<line x1="216" y1="72" x2="400" y2="72" stroke="#4f5d75" marker-end="url(#arrow)"/>'
+                        + pill_svg(270, 60, 60, "CALL"))
+        self.assertEqual(len(result.nodes), 2)
+        self.assertEqual([node.shape.paint.fill for node in result.nodes], ["#ffffff", "#ffffff"])
+        (connector,) = result.connectors
+        ((text, pill),) = connector.labels
+        self.assertEqual(text.lines[0].text, "CALL")
+        self.assertEqual((pill.x, pill.y, pill.w), (270, 60, 60))
+
+    def test_tag_inside_node_is_not_a_container(self) -> None:
+        result = layout(node_svg(40, 40, tag="SYNC"))
+        self.assertEqual((len(result.nodes), len(result.containers)), (1, 0))
+        ((tag_shape, tag_text),) = result.nodes[0].tags
+        self.assertEqual((tag_shape.w, tag_text.lines[0].text), (28, "SYNC"))
+        self.assertEqual(label_texts(result.nodes[0].label), ["Node", "sub"])
+
+    def test_zone_with_nodes_is_container_with_title(self) -> None:
+        zone = ('<rect x="20" y="20" width="500" height="140" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.10)"/>'
+                + pill_svg(200, 24, 120, "BACKGROUND THREAD"))
+        result = layout(zone + node_svg(40, 60))
+        (container,) = result.containers
+        self.assertEqual(label_texts(container.texts), ["BACKGROUND THREAD"])
+        self.assertEqual(len(result.nodes), 1)
+        self.assertEqual(result.pills[container.texts[0].index].w, 120)
+
+    def test_label_inside_zone_is_edge_label_not_title(self) -> None:
+        zone = '<rect x="20" y="20" width="700" height="140" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.10)"/>'
+        body = (zone + node_svg(40, 60) + node_svg(400, 60)
+                + '<line x1="216" y1="92" x2="400" y2="92" stroke="#4f5d75" marker-end="url(#arrow)"/>'
+                + pill_svg(270, 74, 68, "MATERIALIZE"))
+        result = layout(body)
+        self.assertEqual(result.containers[0].texts, [])
+        self.assertEqual(label_texts(t for t, _ in result.connectors[0].labels), ["MATERIALIZE"])
+
+    def test_text_inside_container_but_not_a_node_belongs_to_container(self) -> None:
+        table = ('<rect x="60" y="160" width="200" height="160" rx="6" fill="#ffffff" stroke="#2d3142"/>'
+                 '<rect x="60" y="160" width="200" height="40" rx="6" fill="rgba(45,49,66,0.04)"/>'
+                 f'<text x="76" y="184" fill="#2d3142" {MONO}>customer</text>'
+                 f'<text x="76" y="232" fill="#2d3142" {MONO}>id</text>'
+                 f'<text x="244" y="232" fill="#4f5d75" {MONO} text-anchor="end">uuid</text>'
+                 '<line x1="60" y1="216" x2="260" y2="216" stroke="rgba(45,49,66,0.22)"/>')
+        result = layout(table)
+        (container,) = result.containers
+        self.assertEqual(len(container.child_strokes), 1)
+        self.assertEqual(result.connectors, [])
+        self.assertEqual(label_texts(result.nodes[0].label), ["customer"])
+        self.assertEqual(label_texts(container.texts), ["id", "uuid"])
+        self.assertEqual(result.free_texts, [])
+
+    def test_single_column_texts_form_label(self) -> None:
+        result = layout(node_svg(40, 40, title="Worker"))
+        self.assertEqual(label_texts(result.nodes[0].label), ["Worker", "sub"])
+        self.assertEqual(result.nodes[0].child_texts, [])
+
+    def test_multi_column_texts_become_children(self) -> None:
+        table = ('<rect x="40" y="40" width="240" height="120" fill="#ffffff" stroke="#2d3142"/>'
+                 f'<text x="52" y="80" fill="#2d3142" {MONO}>id</text>'
+                 f'<text x="268" y="80" fill="#4f5d75" {MONO} text-anchor="end">uuid</text>'
+                 '<line x1="40" y1="88" x2="280" y2="88" stroke="rgba(45,49,66,0.12)"/>')
+        result = layout(table)
+        (node,) = result.nodes
+        self.assertEqual(node.label, [])
+        self.assertEqual(label_texts(node.child_texts), ["id", "uuid"])
+        self.assertEqual(len(node.child_strokes), 1)
+        self.assertEqual(result.connectors, [])
+
+    def test_endpoints_attach_to_touching_nodes(self) -> None:
+        body = (node_svg(40, 40) + node_svg(400, 40)
+                + '<line x1="218" y1="60" x2="400" y2="60" stroke="#4f5d75" marker-end="url(#arrow)"/>'
+                + '<line x1="219" y1="90" x2="400" y2="90" stroke="#4f5d75" marker-end="url(#arrow)"/>')
+        result = layout(body)
+        self.assertEqual([(c.source, c.target) for c in result.connectors],
+                         [(("node", 0), ("node", 1)), (None, ("node", 1))])
+
+    def test_endpoint_attaches_to_innermost_shape(self) -> None:
+        zone = '<rect x="20" y="20" width="700" height="200" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.10)"/>'
+        body = zone + node_svg(40, 60) + '<path d="M 128,124 V 220" fill="none" stroke="#4f5d75" marker-end="url(#arrow)"/>'
+        result = layout(body)
+        self.assertEqual((result.connectors[0].source, result.connectors[0].target), (("node", 0), ("container", 0)))
+
+    def test_masks_and_pills_are_never_attach_targets(self) -> None:
+        body = (node_svg(400, 40) + pill_svg(200, 60, 60, "NOTE")
+                + '<line x1="260" y1="66" x2="400" y2="66" stroke="#4f5d75" marker-end="url(#arrow)"/>')
+        result = layout(body)
+        self.assertEqual((result.connectors[0].source, result.connectors[0].target), (None, ("node", 0)))
+
+    def test_label_attaches_by_box_gap_not_centre(self) -> None:
+        body = ('<path d="M 896,296 V 400" fill="none" stroke="#4f5d75" marker-end="url(#arrow)"/>'
+                '<path d="M 640,296 V 344 Q 640,352 648,352 H 1112 Q 1120,352 1120,360 V 400" fill="none" stroke="#4f5d75" marker-end="url(#arrow)"/>'
+                + pill_svg(904, 314, 64, "MARK_DIRTY"))
+        result = layout(body)
+        self.assertEqual(label_texts(t for t, _ in result.connectors[0].labels), ["MARK_DIRTY"])
+        self.assertEqual(result.connectors[1].labels, [])
+
+    def test_equidistant_label_tie_breaks_on_document_order(self) -> None:
+        body = ('<line x1="120" y1="100" x2="120" y2="300" stroke="#4f5d75"/>'
+                '<line x1="180" y1="100" x2="180" y2="300" stroke="#4f5d75"/>'
+                + pill_svg(130, 190, 40, "MID"))
+        result = layout(body)
+        self.assertEqual([len(c.labels) for c in result.connectors], [1, 0])
+
+    def test_label_beyond_16px_stays_free(self) -> None:
+        body = '<line x1="100" y1="100" x2="300" y2="100" stroke="#4f5d75"/>' + pill_svg(150, 117, 40, "FAR")
+        result = layout(body)
+        self.assertEqual(result.connectors[0].labels, [])
+        self.assertEqual(label_texts(result.free_texts), ["FAR"])
 
 
 if __name__ == "__main__":

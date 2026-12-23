@@ -703,6 +703,259 @@ def _text(element: ET.Element, attrs: dict[str, str], dx: float, dy: float, inde
     )]
 
 
+# --- Classification ----------------------------------------------------------
+
+ATTACH_TOLERANCE = 2.0
+LABEL_DISTANCE = 16.0
+TITLE_BAND = 24.0
+TAG_AREA_RATIO = 0.25
+Box = tuple[float, float, float, float]  # left, top, right, bottom
+Ref = tuple[str, int]  # ("node" | "container", index)
+
+
+@dataclass
+class Container:
+    shape: Shape
+    texts: list[Text]  # its title band and any other text it holds outside nodes
+    child_strokes: list[Stroke]
+
+
+@dataclass
+class Node:
+    shape: Shape
+    label: list[Text]
+    child_texts: list[Text]
+    tags: list[tuple[Shape, Text]]
+    child_strokes: list[Stroke]
+
+
+@dataclass
+class Connector:
+    stroke: Stroke
+    source: Ref | None
+    target: Ref | None
+    labels: list[tuple[Text, Shape | None]]
+
+
+@dataclass
+class Layout:
+    paper: str
+    background: list[Shape]
+    containers: list[Container]
+    nodes: list[Node]
+    connectors: list[Connector]
+    free_texts: list[Text]
+    pills: dict[int, Shape]  # text index -> its paper-coloured background
+
+
+def shape_box(shape: Shape) -> Box:
+    return (shape.x, shape.y, shape.x + shape.w, shape.y + shape.h)
+
+
+def text_anchor(text: Text) -> Point:
+    """A point inside the first line's glyphs: the anchor x at mid x-height."""
+    line = text.lines[0]
+    return (line.x, line.y - text.size * 0.35)
+
+
+def text_box(text: Text) -> Box:
+    spacing = 0.0
+    if text.letter_spacing and text.letter_spacing.endswith("em"):
+        spacing = number(text.letter_spacing[:-2], 0.0)
+    width = max(len(line.text) for line in text.lines) * text.size * (0.6 + spacing)
+    first, last = text.lines[0], text.lines[-1]
+    left = {"start": first.x, "middle": first.x - width / 2, "end": first.x - width}[text.anchor]
+    return (left, first.y - text.size, left + width, last.y + text.size * 0.25)
+
+
+def _inside(point: Point, box: Box, margin: float = 0.0) -> bool:
+    return box[0] - margin <= point[0] <= box[2] + margin and box[1] - margin <= point[1] <= box[3] + margin
+
+
+def _contains(outer: Box, inner: Box) -> bool:
+    return outer[0] <= inner[0] and outer[1] <= inner[1] and inner[2] <= outer[2] and inner[3] <= outer[3] and outer != inner
+
+
+def _area(box: Box) -> float:
+    return (box[2] - box[0]) * (box[3] - box[1])
+
+
+def _same_color(a: str | None, b: str | None) -> bool:
+    return a is not None and b is not None and a.strip().lower() == b.strip().lower()
+
+
+def _touches(point: Point, shape: Shape) -> bool:
+    if shape.kind == "ellipse" and shape.w > 0 and shape.h > 0:
+        rx, ry = shape.w / 2, shape.h / 2
+        radial = math.hypot((point[0] - shape.x - rx) / rx, (point[1] - shape.y - ry) / ry)
+        return abs(radial - 1) * min(rx, ry) <= ATTACH_TOLERANCE
+    box = shape_box(shape)
+    near = _inside(point, box, ATTACH_TOLERANCE)
+    deep = (box[0] + ATTACH_TOLERANCE < point[0] < box[2] - ATTACH_TOLERANCE
+            and box[1] + ATTACH_TOLERANCE < point[1] < box[3] - ATTACH_TOLERANCE)
+    return near and not deep
+
+
+def stroke_polyline(stroke: Stroke) -> list[Point]:
+    return [stroke.start, *stroke.corners, *stroke.curve_controls, stroke.end]
+
+
+def _point_box_gap(point: Point, box: Box) -> float:
+    return math.hypot(max(box[0] - point[0], 0.0, point[0] - box[2]), max(box[1] - point[1], 0.0, point[1] - box[3]))
+
+
+def _point_segment_gap(point: Point, a: Point, b: Point) -> float:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    length = dx * dx + dy * dy
+    t = 0.0 if length == 0 else max(0.0, min(1.0, ((point[0] - a[0]) * dx + (point[1] - a[1]) * dy) / length))
+    return math.hypot(point[0] - a[0] - t * dx, point[1] - a[1] - t * dy)
+
+
+def _crosses(a: Point, b: Point, c: Point, d: Point) -> bool:
+    def side(p: Point, q: Point, r: Point) -> float:
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+    return side(a, b, c) * side(a, b, d) <= 0 and side(c, d, a) * side(c, d, b) <= 0
+
+
+def _segment_gap(box: Box, a: Point, b: Point) -> float:
+    """Exact distance between a box and a segment; 0 when they touch or cross."""
+    corners = [(box[0], box[1]), (box[2], box[1]), (box[2], box[3]), (box[0], box[3])]
+    if _inside(a, box) or _inside(b, box) or any(
+        _crosses(a, b, corners[i], corners[(i + 1) % 4]) for i in range(4)
+    ):
+        return 0.0
+    # Separated convex shapes are closest at an endpoint of one of them.
+    return min([_point_box_gap(a, box), _point_box_gap(b, box)] + [_point_segment_gap(c, a, b) for c in corners])
+
+
+def classify(scene: Scene) -> Layout:
+    """Decide what every primitive is: page, mask, pill, tag, container, node, connector or free."""
+    canvas: Box = (0.0, 0.0, scene.width, scene.height)
+    background = [s for s in scene.shapes if s.kind == "rect" and _contains_or_equal(shape_box(s), canvas)]
+    painted = [s for s in background if s.paint.fill and not s.paint.fill.startswith("url(")]
+    paper = painted[0].paint.fill if painted else "#ffffff"
+    shapes = [s for s in scene.shapes if s not in background]
+
+    # Paper-filled, unstroked rects directly under an identical shape are node masks.
+    masks = {
+        id(shape) for shape, following in zip(shapes, shapes[1:])
+        if shape.kind == "rect" and _same_color(shape.paint.fill, paper) and shape.paint.stroke is None
+        and shape_box(shape) == shape_box(following)
+    }
+    shapes = [s for s in shapes if id(s) not in masks]
+
+    texts = sorted(scene.texts, key=lambda t: t.index)
+    pills: dict[int, Shape] = {}
+    pill_ids: set[int] = set()
+    for shape in shapes:
+        if shape.kind != "rect" or not _same_color(shape.paint.fill, paper) or shape.paint.stroke is not None:
+            continue
+        inside = [t for t in texts if t.index not in pills and _inside(text_anchor(t), shape_box(shape))]
+        if inside:
+            later = [t for t in inside if t.index > shape.index]
+            pills[(later or inside)[0].index] = shape
+            pill_ids.add(id(shape))
+    shapes = [s for s in shapes if id(s) not in pill_ids]
+
+    claimed: set[int] = set()  # text indexes with an owner
+    tags: dict[int, tuple[Shape, Text]] = {}
+    for shape in shapes:
+        unfilled = shape.paint.fill == "none" or _same_color(shape.paint.fill, paper)
+        if shape.kind != "rect" or not unfilled or shape.paint.stroke is None:
+            continue
+        hosts = [o for o in shapes if o is not shape and _contains(shape_box(o), shape_box(shape))
+                 and _area(shape_box(shape)) < TAG_AREA_RATIO * _area(shape_box(o))]
+        inside = [t for t in texts if _inside(text_anchor(t), shape_box(shape))]
+        if hosts and len(inside) == 1:
+            tags[id(shape)] = (shape, inside[0])
+            claimed.add(inside[0].index)
+    tag_shapes = {key: value[0] for key, value in tags.items()}
+    body = [s for s in shapes if id(s) not in tag_shapes]
+
+    container_shapes = [s for s in body if any(o is not s and _contains(shape_box(s), shape_box(o)) for o in body)]
+    node_shapes = [s for s in body if s not in container_shapes]
+    containers = [Container(s, [], []) for s in container_shapes]
+    nodes = [Node(s, [], [], [], []) for s in node_shapes]
+    for shape, text in tags.values():
+        host = min((n for n in nodes if _contains(shape_box(n.shape), shape_box(shape))),
+                   key=lambda n: _area(shape_box(n.shape)), default=None)
+        if host is not None:
+            host.tags.append((shape, text))
+        else:
+            claimed.discard(text.index)
+
+    def innermost(items: list, point: Point):
+        holding = [item for item in items if _inside(point, shape_box(item.shape))]
+        return min(holding, key=lambda item: _area(shape_box(item.shape)), default=None)
+
+    # Texts belong to the innermost node holding their anchor. A container takes its
+    # top-band title now, and other text it holds only if no connector claims it.
+    for text in texts:
+        if text.index in claimed:
+            continue
+        anchor = text_anchor(text)
+        owner = innermost(nodes, anchor)
+        if owner is not None:
+            owner.label.append(text)
+            claimed.add(text.index)
+            continue
+        zone = innermost(containers, anchor)
+        if zone is not None and anchor[1] - zone.shape.y <= TITLE_BAND:
+            zone.texts.append(text)
+            claimed.add(text.index)
+    for node in nodes:
+        columns = {(round(t.lines[0].x, 1), t.anchor) for t in node.label}
+        if len(columns) > 1:
+            node.child_texts, node.label = node.label, []
+
+    targets: list[tuple[Ref, Shape]] = [(("node", i), n.shape) for i, n in enumerate(nodes)]
+    targets += [(("container", i), c.shape) for i, c in enumerate(containers)]
+
+    def attach(point: Point) -> Ref | None:
+        touching = [(ref, s) for ref, s in targets if _touches(point, s)]
+        if not touching:
+            return None
+        return min(touching, key=lambda item: (_area(shape_box(item[1])), item[1].index))[0]
+
+    connectors: list[Connector] = []
+    for stroke in sorted(scene.strokes, key=lambda s: s.index):
+        if stroke.marker_start is None and stroke.marker_end is None:
+            holders = [h for h in [*nodes, *containers]
+                       if all(_inside(p, shape_box(h.shape)) for p in stroke_polyline(stroke))]
+            host = min(holders, key=lambda h: _area(shape_box(h.shape)), default=None)
+            if host is not None:
+                host.child_strokes.append(stroke)
+                continue
+        connectors.append(Connector(stroke, attach(stroke.start), attach(stroke.end), []))
+
+    free_texts: list[Text] = []
+    for text in texts:
+        if text.index in claimed:
+            continue
+        pill = pills.get(text.index)
+        box = shape_box(pill) if pill is not None else text_box(text)
+        best: tuple[float, int, Connector] | None = None
+        for connector in connectors:
+            points = stroke_polyline(connector.stroke)
+            gap = min(_segment_gap(box, a, b) for a, b in zip(points, points[1:]))
+            if gap <= LABEL_DISTANCE and (best is None or (gap, connector.stroke.index) < best[:2]):
+                best = (gap, connector.stroke.index, connector)
+        zone = innermost(containers, text_anchor(text))
+        if best is not None:
+            best[2].labels.append((text, pill))
+        elif zone is not None:
+            zone.texts.append(text)
+        else:
+            free_texts.append(text)
+
+    return Layout(paper, background, containers, nodes, connectors, free_texts, pills)
+
+
+def _contains_or_equal(outer: Box, inner: Box) -> bool:
+    return outer[0] <= inner[0] and outer[1] <= inner[1] and inner[2] <= outer[2] and inner[3] <= outer[3]
+
+
 def convert(html: str, source_name: str) -> str:
     """Convert source HTML to a draw.io document string."""
     pages = []
