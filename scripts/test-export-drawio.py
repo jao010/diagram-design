@@ -295,6 +295,10 @@ class ExportDrawioCollectTests(unittest.TestCase):
         self.assertEqual(g.corners, ((640, 352), (1120, 352)))
         self.assertEqual(g.end, (1120, 400))
 
+    def test_parse_path_step_keeps_the_curve_end_when_it_turns_again(self) -> None:
+        g = H.parse_path("M 640,320 H 702 Q 710,320 710,328 H 780")
+        self.assertEqual(g.corners, ((710, 320), (710, 328)))
+
     def test_parse_path_cubic_records_controls(self) -> None:
         g = H.parse_path("M 420 160 C 420 96, 200 96, 200 160")
         self.assertEqual((g.start, g.end), ((420, 160), (200, 160)))
@@ -364,7 +368,7 @@ class ExportDrawioCollectTests(unittest.TestCase):
                   '<tspan x="40" dy="18">two.</tspan></text></svg>')
         text = s.texts[0]
         self.assertEqual([(line.text, line.x, line.y) for line in text.lines], [("One;", 40, 108), ("two.", 40, 126)])
-        self.assertEqual((text.anchor, text.family, text.size, text.italic), ("end", "Instrument Serif", 14, True))
+        self.assertEqual((text.anchor, text.family, text.size, text.italic), ("end", "Instrument Serif, serif", 14, True))
 
     def test_shape_paint_and_geometry(self) -> None:
         s = scene('<svg viewBox="0 0 100 100"><rect x="1" y="2" width="30" height="20" rx="6" fill="rgba(45,49,66,0.03)" '
@@ -434,6 +438,23 @@ class ExportDrawioClassifyTests(unittest.TestCase):
         ((tag_shape, tag_text),) = result.nodes[0].tags
         self.assertEqual((tag_shape.w, tag_text.lines[0].text), (28, "SYNC"))
         self.assertEqual(label_texts(result.nodes[0].label), ["Node", "sub"])
+
+    def test_unstroked_filler_in_host_colour_is_dropped(self) -> None:
+        header = ('<rect x="60" y="160" width="200" height="40" rx="6" fill="rgba(45,49,66,0.04)" stroke="#2d3142"/>'
+                  '<rect x="60" y="192" width="200" height="8" fill="rgba(45,49,66,0.04)"/>'
+                  f'<text x="76" y="176" fill="#4f5d75" {MONO}>ENTITY</text>'
+                  '<text x="76" y="192" fill="#2d3142" font-size="13" font-weight="600">Author</text>')
+        result = layout(header)
+        self.assertEqual((len(result.nodes), len(result.containers)), (1, 0))
+        self.assertEqual(label_texts(result.nodes[0].label), ["ENTITY", "Author"])
+
+    def test_transparent_fill_tag_is_a_tag(self) -> None:
+        body = node_svg(40, 40).replace('<text x="128" y="76"', '<rect x="48" y="48" width="28" height="12" rx="2" fill="transparent" '
+                                        'stroke="rgba(90,101,128,0.40)" stroke-width="0.8"/>'
+                                        f'<text x="62" y="57" fill="#5a6580" {MONO} text-anchor="middle">EXT</text><text x="128" y="76"', 1)
+        result = layout(body)
+        self.assertEqual((len(result.nodes), len(result.containers)), (1, 0))
+        self.assertEqual(label_texts(t for _, t in result.nodes[0].tags), ["EXT"])
 
     def test_zone_with_nodes_is_container_with_title(self) -> None:
         zone = ('<rect x="20" y="20" width="500" height="140" rx="8" fill="rgba(45,49,66,0.02)" stroke="rgba(45,49,66,0.10)"/>'
@@ -525,6 +546,111 @@ class ExportDrawioClassifyTests(unittest.TestCase):
         result = layout(body)
         self.assertEqual(result.connectors[0].labels, [])
         self.assertEqual(label_texts(result.free_texts), ["FAR"])
+
+
+def cells(document: str, page: int = 0) -> list[ET.Element]:
+    return ET.fromstring(document).findall("diagram")[page].findall("./mxGraphModel/root/mxCell")
+
+
+def style_of(cell: ET.Element) -> dict[str, str]:
+    pairs = (part.split("=", 1) for part in (cell.get("style") or "").split(";") if part)
+    return {pair[0]: (pair[1] if len(pair) > 1 else "") for pair in pairs}
+
+
+def convert_svg(body: str, head: str = "", width: int = 1280, height: int = 720) -> str:
+    return H.convert(page(f'<svg viewBox="0 0 {width} {height}">{ARROW_DEFS}{PAPER}{body}</svg>', head), "t.html")
+
+
+TWO_NODES = (node_svg(40, 40, title="Source", tag="SYNC") + node_svg(400, 40, title="Target")
+             + '<line x1="216" y1="72" x2="400" y2="72" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>'
+             + pill_svg(270, 60, 60, "CALL"))
+
+
+class ExportDrawioEmitTests(unittest.TestCase):
+    def test_composite_rgba_over_paper(self) -> None:
+        self.assertEqual(H.composite("rgba(191,69,32,0.08)", "#f5f5f5"), "#f1e7e4")  # round(c*a + p*(1-a))
+        self.assertEqual(H.composite("#FFF", "#f5f5f5"), "#ffffff")
+        self.assertEqual(H.composite("none", "#f5f5f5"), "none")
+        self.assertEqual(H.composite(None, "#f5f5f5"), "none")
+        self.assertEqual(H.composite("url(#dots)", "#f5f5f5"), "none")
+
+    def test_output_is_deterministic(self) -> None:
+        self.assertEqual(convert_svg(TWO_NODES), convert_svg(TWO_NODES))
+
+    def test_no_rgba_and_no_font_source_in_output(self) -> None:
+        document = convert_svg(TWO_NODES + '<rect x="600" y="300" width="50" height="50" fill="rgba(191,69,32,0.08)" stroke="rgba(45,49,66,0.3)"/>')
+        self.assertNotIn("rgba(", document)
+        self.assertNotIn("fontSource", document)
+
+    def test_one_page_per_live_svg_named_from_title(self) -> None:
+        html = page('<svg viewBox="0 0 10 10"><title>Alpha &amp; Co</title><rect width="2" height="2" fill="#fff"/></svg>'
+                    '<svg viewBox="0 0 10 10"><rect width="2" height="2" fill="#fff"/></svg>')
+        diagrams = ET.fromstring(H.convert(html, "t.html")).findall("diagram")
+        self.assertEqual([d.get("name") for d in diagrams], ["Alpha & Co", "Page 2"])
+        self.assertEqual([d.get("id") for d in diagrams], ["p1", "p2"])
+
+    def test_page_size_and_background(self) -> None:
+        model = ET.fromstring(convert_svg(TWO_NODES, width=1000, height=500)).find("diagram/mxGraphModel")
+        self.assertEqual((model.get("pageWidth"), model.get("pageHeight"), model.get("background")), ("1000", "500", "#f5f5f5"))
+
+    def test_attached_edge_has_source_target_and_constraints(self) -> None:
+        all_cells = cells(convert_svg(TWO_NODES))
+        edge = next(c for c in all_cells if c.get("edge") == "1")
+        by_id = {c.get("id"): c for c in all_cells}
+        self.assertIn("Source", by_id[edge.get("source")].get("value"))
+        self.assertIn("Target", by_id[edge.get("target")].get("value"))
+        style = style_of(edge)
+        self.assertEqual((style["exitX"], style["exitY"], style["entryX"], style["entryY"]), ("1", "0.5", "0", "0.5"))
+        self.assertEqual((style["exitPerimeter"], style["endArrow"], style["strokeColor"]), ("0", "block", "#4f5d75"))
+
+    def test_corners_become_waypoints_and_hop_sets_jump(self) -> None:
+        body = '<path d="M 640,296 V 344 Q 640,352 648,352 H 888 a 8,8 0 0,1 16,0 H 1112 Q 1120,352 1120,360 V 400" fill="none" stroke="#4f5d75" marker-end="url(#arrow)"/>'
+        edge = next(c for c in cells(convert_svg(body)) if c.get("edge") == "1")
+        points = [(p.get("x"), p.get("y")) for p in edge.findall("mxGeometry/Array/mxPoint")]
+        self.assertEqual(points, [("640", "352"), ("1120", "352")])
+        self.assertEqual(style_of(edge)["jumpStyle"], "arc")
+        self.assertEqual(style_of(edge)["rounded"], "1")
+
+    def test_edge_label_is_child_of_edge(self) -> None:
+        all_cells = cells(convert_svg(TWO_NODES))
+        edge = next(c for c in all_cells if c.get("edge") == "1")
+        label = next(c for c in all_cells if "CALL" in (c.get("value") or ""))
+        self.assertEqual(label.get("parent"), edge.get("id"))
+        self.assertIn("edgeLabel", label.get("style"))
+        self.assertEqual(label.find("mxGeometry").get("relative"), "1")
+
+    def test_tag_is_child_of_node(self) -> None:
+        all_cells = cells(convert_svg(TWO_NODES))
+        tag = next(c for c in all_cells if (c.get("value") or "").endswith("SYNC</span>"))
+        parent = {c.get("id"): c for c in all_cells}[tag.get("parent")]
+        self.assertIn("Source", parent.get("value"))
+        self.assertEqual((tag.find("mxGeometry").get("x"), tag.find("mxGeometry").get("y")), ("8", "8"))
+
+    def test_text_without_paint_uses_svg_black_and_body_font(self) -> None:
+        head = "<style>:root { --sans: 'Geist', sans-serif; } body { font-family: var(--sans); color: #2d3142; }</style>"
+        document = convert_svg('<text x="600" y="600">plain</text>', head)
+        text = next(c for c in cells(document) if "plain" in (c.get("value") or ""))
+        self.assertEqual((style_of(text)["fontColor"], style_of(text)["fontFamily"]), ("#000000", "Geist, sans-serif"))
+
+    def test_font_family_keeps_its_fallback_stack(self) -> None:
+        document = convert_svg('<text x="600" y="600" fill="#2d3142" font-family="\'Geist Mono\', ui-monospace, monospace">mono</text>')
+        text = next(c for c in cells(document) if "mono" in (c.get("value") or ""))
+        self.assertEqual(style_of(text)["fontFamily"], "Geist Mono, ui-monospace, monospace")
+
+    def test_unicode_and_xml_specials_round_trip(self) -> None:
+        document = convert_svg('<text x="600" y="600" fill="#2d3142">Ação &amp; &lt;Saída&gt; "漢"</text>')
+        text = next(c for c in cells(document) if "漢" in (c.get("value") or ""))
+        self.assertIn('Ação &amp; &lt;Saída&gt; "漢"', text.get("value"))
+
+    def test_triangle_diamond_and_generic_polygon_shapes(self) -> None:
+        body = ('<polygon points="500,192 600,240 500,288 400,240" fill="#fff" stroke="#2d3142"/>'
+                '<polygon points="100,100 140,120 100,140" fill="#fff" stroke="#2d3142"/>'
+                '<polygon points="0,4 188,4 200,18 188,32 0,32" fill="#2d3142"/>')
+        styles = [style_of(c) for c in cells(convert_svg(body)) if c.get("vertex") == "1"]
+        self.assertTrue(any("rhombus" in s for s in styles))
+        self.assertTrue(any("triangle" in s and s.get("direction") == "east" for s in styles))
+        stencil = next(s["shape"] for s in styles if s.get("shape", "").startswith("stencil("))
+        self.assertGreater(len(stencil), len("stencil()"))
 
 
 if __name__ == "__main__":

@@ -10,13 +10,16 @@ and every size is bounded. See references/export-drawio.md.
 from __future__ import annotations
 
 import argparse
+import base64
 import html as html_lib
 import importlib.util
 import math
 import re
 import sys
 import types
+import urllib.parse
 import xml.etree.ElementTree as ET
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -522,8 +525,15 @@ def parse_path(d: str) -> PathGeometry:
     corners: list[Point] = []
     previous = points[0]
     for position, (kind, end, control) in enumerate(segments):
+        following = segments[position + 1] if position + 1 < len(segments) else None
         if kind == "corner":
             corners.append(control)
+            # A step (H, Q, H) turns again after the curve: its end is a waypoint too.
+            if following is not None and following[0] == "line":
+                after = following[1]
+                turn = (end[0] - control[0]) * (after[1] - end[1]) - (end[1] - control[1]) * (after[0] - end[0])
+                if turn != 0:
+                    corners.append(end)
         elif kind == "line" and position + 1 < len(segments) and segments[position + 1][0] == "line":
             following = segments[position + 1][1]
             turn = (end[0] - previous[0]) * (following[1] - end[1]) - (end[1] - previous[1]) * (following[0] - end[0])
@@ -534,10 +544,11 @@ def parse_path(d: str) -> PathGeometry:
 
 
 def _font_family(value: str | None) -> str | None:
+    """The CSS family stack without quotes, so draw.io falls back the way the browser would."""
     if not value:
         return None
-    first = value.split(",")[0].strip().strip("'\"").strip()
-    return first or None
+    names = [name.strip().strip("'\"").strip() for name in value.split(",")]
+    return ", ".join(name for name in names if name) or None
 
 
 def _marker_kinds(root: ET.Element) -> dict[str, str | None]:
@@ -616,8 +627,9 @@ def collect(root: ET.Element) -> Scene:
         if attrs.get("visibility") in ("hidden", "collapse"):
             return
         fill = attrs.get("fill", "#000000")
+        fill = "none" if fill.lower() == "transparent" else fill
         stroke = attrs.get("stroke")
-        stroke = None if stroke in (None, "none") else stroke
+        stroke = None if stroke is None or stroke.lower() in ("none", "transparent") else stroke
         paint = Paint(fill, stroke, number(attrs.get("stroke-width"), 1.0), attrs.get("stroke-dasharray"), round(opacity, 4))
 
         def shape(kind: str, x: float, y: float, w: float, h: float, rx: float = 0.0, points: tuple[Point, ...] = ()) -> None:
@@ -845,6 +857,17 @@ def classify(scene: Scene) -> Layout:
     }
     shapes = [s for s in shapes if id(s) not in masks]
 
+    # Unstroked fillers painted in their host's colour (squaring off a header's rounded
+    # corners, say) add nothing a draw.io user would edit.
+    fillers = {
+        id(shape) for shape in shapes
+        if shape.paint.stroke is None and any(
+            host is not shape and _contains(shape_box(host), shape_box(shape))
+            and _same_color(host.paint.fill, shape.paint.fill) for host in shapes)
+        and not any(_inside(text_anchor(t), shape_box(shape)) for t in scene.texts)
+    }
+    shapes = [s for s in shapes if id(s) not in fillers]
+
     texts = sorted(scene.texts, key=lambda t: t.index)
     pills: dict[int, Shape] = {}
     pill_ids: set[int] = set()
@@ -956,15 +979,412 @@ def _contains_or_equal(outer: Box, inner: Box) -> bool:
     return outer[0] <= inner[0] and outer[1] <= inner[1] and inner[2] <= outer[2] and inner[3] <= outer[3]
 
 
+# --- draw.io emission --------------------------------------------------------
+
+HEX_RE = re.compile(r"#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})")
+RGB_RE = re.compile(r"rgba?\(\s*([^)]*)\)", re.IGNORECASE)
+VAR_RE = re.compile(r"var\(\s*(--[\w-]+)\s*(?:,\s*([^)]*))?\)")
+MAX_VAR_DEPTH = 4
+MAX_VAR_LENGTH = 256
+
+
+@dataclass(frozen=True)
+class TextDefaults:
+    color: str   # body color, used for currentColor
+    family: str  # body font-family, inherited by text without one
+
+
+def _rgb(color: str) -> tuple[float, float, float, float] | None:
+    color = color.strip()
+    match = HEX_RE.fullmatch(color)
+    if match:
+        digits = match.group(1)
+        if len(digits) == 3:
+            digits = "".join(c * 2 for c in digits)
+        return (int(digits[0:2], 16), int(digits[2:4], 16), int(digits[4:6], 16), 1.0)
+    match = RGB_RE.fullmatch(color)
+    if match:
+        parts = [p for p in re.split(r"[\s,/]+", match.group(1).strip()) if p]
+        if len(parts) in (3, 4) and all(NUMBER_RE.fullmatch(p.rstrip("%")) for p in parts):
+            values = [float(p.rstrip("%")) * (2.55 if p.endswith("%") and i < 3 else 0.01 if p.endswith("%") else 1)
+                      for i, p in enumerate(parts)]
+            alpha = values[3] if len(values) == 4 else 1.0
+            return (*(max(0.0, min(255.0, v)) for v in values[:3]), max(0.0, min(1.0, alpha)))
+    return None
+
+
+def composite(color: str | None, paper: str) -> str:
+    """A solid #rrggbb for draw.io: translucent paint is composited over the paper."""
+    if color is None or color.strip().lower() in ("none", "transparent") or color.strip().startswith("url("):
+        return "none"
+    rgba = _rgb(color)
+    if rgba is None:
+        return color.strip().lower()
+    base = _rgb(paper) or (255, 255, 255, 1.0)
+    r, g, b, a = rgba
+    mixed = (round(c * a + p * (1 - a)) for c, p in zip((r, g, b), base[:3]))
+    return "#" + "".join(f"{int(c):02x}" for c in mixed)
+
+
+def _resolve_vars(value: str, tokens: dict[str, str], depth: int = 0) -> str:
+    if depth >= MAX_VAR_DEPTH or len(value) > MAX_VAR_LENGTH:
+        return value
+
+    def substitute(match: re.Match[str]) -> str:
+        found = tokens.get(match.group(1), match.group(2) or "")
+        return _resolve_vars(found, tokens, depth + 1)[:MAX_VAR_LENGTH]
+
+    return VAR_RE.sub(substitute, value)[:MAX_VAR_LENGTH]
+
+
+def text_defaults(html: str) -> TextDefaults:
+    """Read the page's body color and font-family, resolving :root custom properties."""
+    export_svg = load_export_svg()
+    tokens: dict[str, str] = {}
+    values: dict[str, str] = {}
+    pending = list(export_svg._html_css_rules(html))
+    ordered = []
+    while pending:
+        rule = pending.pop(0)
+        if rule.group:
+            pending[0:0] = rule.children
+        elif not rule.statement and not rule.selector.startswith("@"):
+            ordered.append(rule)
+    for rule in ordered:
+        parts = [p.strip().lower() for p in export_svg.selector_list_parts(rule.selector)]
+        if not any(p in (":root", "html", "body") for p in parts):
+            continue
+        for declaration in rule.css[rule.start:rule.end].split(";"):
+            name, colon, value = declaration.partition(":")
+            name = name.strip()
+            if not colon:
+                continue
+            if name.startswith("--"):
+                tokens[name] = value.strip()
+            elif name.lower() in ("color", "font-family"):
+                values[name.lower()] = value.strip()
+    color = _resolve_vars(values.get("color", "#000000"), tokens)
+    family = _font_family(_resolve_vars(values.get("font-family", ""), tokens)) or "Helvetica"
+    return TextDefaults(color, family)
+
+
+def fmt(value: float) -> str:
+    text = f"{value:.4f}".rstrip("0").rstrip(".")
+    return "0" if text in ("-0", "") else text
+
+
+def style(*flags: str, **pairs: object) -> str:
+    items = list(flags) + [f"{key.replace('_', '-') if key.startswith('_') else key}={value}"
+                           for key, value in pairs.items() if value is not None]
+    return ";".join(items) + ";"
+
+
+def _escape(text: str) -> str:
+    return html_lib.escape(text, quote=False)
+
+
+def _span(text: str, family: str, size: float, color: str, weight: str | None, spacing: str | None) -> str:
+    css = [f"font-family:{family}", f"font-size:{fmt(size)}px", f"color:{color}"]
+    if weight:
+        css.append(f"font-weight:{weight}")
+    if spacing:
+        css.append(f"letter-spacing:{spacing}")
+    return f'<span style="{";".join(css)}">{_escape(text)}</span>'
+
+
+class PageWriter:
+    """Emit one draw.io page; ids are p<page>-<seq> in emission order."""
+
+    def __init__(self, layout: Layout, page: int, defaults: TextDefaults) -> None:
+        self.layout = layout
+        self.page = page
+        self.defaults = defaults
+        self.sequence = 0
+        self.cells: list[str] = []
+        self.ids: dict[Ref, str] = {}
+
+    def next_id(self) -> str:
+        self.sequence += 1
+        return f"p{self.page}-{self.sequence}"
+
+    def color(self, value: str | None) -> str:
+        return composite(value, self.layout.paper)
+
+    def text_color(self, text: Text) -> str:
+        if text.fill is None:
+            return "#000000"
+        if text.fill.strip().lower() == "currentcolor":
+            return self.color(self.defaults.color)
+        return self.color(text.fill)
+
+    def family(self, text: Text) -> str:
+        return text.family or self.defaults.family
+
+    def vertex(self, value: str, cell_style: str, box: Box, parent: str = "1", origin: Point = (0.0, 0.0),
+               cell_id: str | None = None, connectable: bool = True) -> str:
+        cell_id = cell_id or self.next_id()
+        extra = "" if connectable else ' connectable="0"'
+        self.cells.append(
+            f'<mxCell id="{cell_id}" value="{html_lib.escape(value)}" style="{html_lib.escape(cell_style)}" '
+            f'vertex="1"{extra} parent="{parent}"><mxGeometry x="{fmt(box[0] - origin[0])}" y="{fmt(box[1] - origin[1])}" '
+            f'width="{fmt(box[2] - box[0])}" height="{fmt(box[3] - box[1])}" as="geometry"/></mxCell>'
+        )
+        return cell_id
+
+    def paint_style(self, paint: Paint) -> dict[str, object]:
+        pairs: dict[str, object] = {
+            "fillColor": self.color(paint.fill),
+            "strokeColor": self.color(paint.stroke),
+            "strokeWidth": fmt(paint.stroke_width) if paint.stroke else None,
+        }
+        if paint.dash and paint.dash.strip() not in ("none", "0"):
+            pairs.update(dashed=1, dashPattern=" ".join(re.split(r"[\s,]+", paint.dash.strip())), fixDash=1)
+        if paint.opacity < 1:
+            pairs["opacity"] = round(paint.opacity * 100)
+        return pairs
+
+    def shape_style(self, shape: Shape) -> str:
+        paint = self.paint_style(shape.paint)
+        if shape.kind == "rect":
+            if shape.rx > 0:
+                return style("rounded=1", "absoluteArcSize=1", f"arcSize={fmt(2 * shape.rx)}", "html=1", **paint)
+            return style("rounded=0", "html=1", **paint)
+        if shape.kind == "ellipse":
+            return style("ellipse", "html=1", **paint)
+        kind = _polygon_kind(shape)
+        if kind == "rhombus":
+            return style("rhombus", "html=1", **paint)
+        if kind in ("east", "west", "north", "south"):
+            return style("triangle", f"direction={kind}", "html=1", **paint)
+        return style(f"shape={_stencil(shape)}", "html=1", **paint)
+
+    def text_value(self, text: Text) -> str:
+        color = self.text_color(text)
+        return "<br>".join(_span(line.text, self.family(text), text.size, color, text.weight, text.letter_spacing)
+                           for line in text.lines)
+
+    def text_style(self, text: Text, background: str | None) -> str:
+        align = {"start": "left", "middle": "center", "end": "right"}[text.anchor]
+        return style("text", "html=1", "whiteSpace=nowrap", "spacing=0", "strokeColor=none",
+                     f"fillColor={background or 'none'}", f"align={align}", "verticalAlign=top",
+                     fontSize=fmt(text.size), fontColor=self.text_color(text), fontFamily=self.family(text),
+                     fontStyle=2 if text.italic else None)
+
+    def text_cell(self, text: Text, parent: str = "1", origin: Point = (0.0, 0.0)) -> None:
+        pill = self.layout.pills.get(text.index)
+        box = shape_box(pill) if pill is not None else _glyph_box(text)
+        background = self.color(pill.paint.fill) if pill is not None else None
+        self.vertex(self.text_value(text), self.text_style(text, background), _glyph_box(text) if pill is None else box,
+                    parent, origin, connectable=False)
+
+    def stroke_cell(self, stroke: Stroke, parent: str = "1", origin: Point = (0.0, 0.0),
+                    source: Ref | None = None, target: Ref | None = None) -> str:
+        pairs = self.paint_style(stroke.paint)
+        pairs.pop("fillColor", None)
+        pairs.update(
+            endArrow=stroke.marker_end or "none", startArrow=stroke.marker_start or "none",
+            endFill=1, startFill=1, endSize=5, startSize=5,
+        )
+        flags = ["edgeStyle=none", "html=1"]
+        if stroke.corners:
+            flags += ["rounded=1", "arcSize=16"]
+        if stroke.curve_controls:
+            flags.append("curved=1")
+        if stroke.hop:
+            flags += ["jumpStyle=arc", "jumpSize=16"]
+        attrs = ""
+        for end, ref, prefix in ((stroke.start, source, "exit"), (stroke.end, target, "entry")):
+            if ref is None:
+                continue
+            shape = (self.layout.nodes[ref[1]].shape if ref[0] == "node" else self.layout.containers[ref[1]].shape)
+            pairs[f"{prefix}X"] = fmt((end[0] - shape.x) / shape.w) if shape.w else "0"
+            pairs[f"{prefix}Y"] = fmt((end[1] - shape.y) / shape.h) if shape.h else "0"
+            pairs[f"{prefix}Dx"] = 0
+            pairs[f"{prefix}Dy"] = 0
+            pairs[f"{prefix}Perimeter"] = 0
+            attrs += f' {"source" if prefix == "exit" else "target"}="{self.ids[ref]}"'
+        cell_id = self.next_id()
+        waypoints = [*stroke.corners, *stroke.curve_controls]
+        points = "".join(f'<mxPoint x="{fmt(p[0] - origin[0])}" y="{fmt(p[1] - origin[1])}"/>' for p in waypoints)
+        self.cells.append(
+            f'<mxCell id="{cell_id}" style="{html_lib.escape(style(*flags, **pairs))}" edge="1" parent="{parent}"{attrs}>'
+            f'<mxGeometry relative="1" as="geometry">'
+            f'<mxPoint x="{fmt(stroke.start[0] - origin[0])}" y="{fmt(stroke.start[1] - origin[1])}" as="sourcePoint"/>'
+            f'<mxPoint x="{fmt(stroke.end[0] - origin[0])}" y="{fmt(stroke.end[1] - origin[1])}" as="targetPoint"/>'
+            + (f'<Array as="points">{points}</Array>' if points else "")
+            + "</mxGeometry></mxCell>"
+        )
+        return cell_id
+
+    def edge_label(self, connector: Connector, edge_id: str, text: Text, pill: Shape | None) -> None:
+        box = shape_box(pill) if pill is not None else _glyph_box(text)
+        centre = ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
+        polyline = [connector.stroke.start, *connector.stroke.corners, *connector.stroke.curve_controls,
+                    connector.stroke.end]
+        along, nearest, total = _project(polyline, centre)
+        relative = 0.0 if total == 0 else 2 * along / total - 1
+        background = self.color(pill.paint.fill) if pill is not None else "none"
+        label_style = style("edgeLabel", "html=1", "align=center", "verticalAlign=middle", "resizable=0", "points=[]",
+                            labelBackgroundColor=background, fontSize=fmt(text.size),
+                            fontColor=self.text_color(text), fontFamily=self.family(text))
+        self.cells.append(
+            f'<mxCell id="{self.next_id()}" value="{html_lib.escape(self.text_value(text))}" '
+            f'style="{html_lib.escape(label_style)}" vertex="1" connectable="0" parent="{edge_id}">'
+            f'<mxGeometry x="{fmt(relative)}" relative="1" as="geometry">'
+            f'<mxPoint x="{fmt(centre[0] - nearest[0])}" y="{fmt(centre[1] - nearest[1])}" as="offset"/>'
+            f"</mxGeometry></mxCell>"
+        )
+
+    def node_cell(self, ref: Ref, node: Node) -> None:
+        shape = node.shape
+        cell_style = self.shape_style(shape)
+        value = ""
+        if node.label:
+            ordered = sorted(node.label, key=lambda t: (t.lines[0].y, t.index))
+            first = ordered[0]
+            blocks = []
+            previous: Text | None = None
+            for text in ordered:
+                gap = 0.0 if previous is None else max(0.0, text.lines[0].y - previous.lines[-1].y - text.size * 1.15)
+                blocks.append(f'<div style="margin-top:{fmt(gap)}px">{self.text_value(text)}</div>' if previous
+                              else self.text_value(text))
+                previous = text
+            value = "".join(blocks)
+            align = {"start": "left", "middle": "center", "end": "right"}[first.anchor]
+            top = max(0.0, first.lines[0].y - shape.y - first.size * 0.95)
+            cell_style += style("whiteSpace=wrap", f"align={align}", "verticalAlign=top", "spacing=0",
+                                f"spacingTop={fmt(top)}", fontFamily=self.family(first), fontSize=fmt(first.size),
+                                fontColor=self.text_color(first))
+            if align == "left":
+                cell_style += style(f"spacingLeft={fmt(first.lines[0].x - shape.x)}")
+            elif align == "right":
+                cell_style += style(f"spacingRight={fmt(shape.x + shape.w - first.lines[0].x)}")
+        cell_id = self.vertex(value, cell_style, shape_box(shape), cell_id=self.ids[ref])
+        origin = (shape.x, shape.y)
+        for tag_shape, tag_text in node.tags:
+            tag_style = self.shape_style(tag_shape) + style(
+                "spacing=0", "whiteSpace=nowrap", fontSize=fmt(tag_text.size), fontColor=self.text_color(tag_text),
+                fontFamily=self.family(tag_text))
+            self.vertex(self.text_value(tag_text), tag_style, shape_box(tag_shape), cell_id, origin, connectable=False)
+        for text in node.child_texts:
+            self.text_cell(text, cell_id, origin)
+        for stroke in node.child_strokes:
+            self.stroke_cell(stroke, cell_id, origin)
+
+    def write(self) -> list[str]:
+        layout = self.layout
+        for index, _ in enumerate(layout.containers):
+            self.ids[("container", index)] = self.next_id()
+        for index, _ in enumerate(layout.nodes):
+            self.ids[("node", index)] = self.next_id()
+        for index, container in enumerate(layout.containers):
+            shape = container.shape
+            cell_id = self.vertex("", self.shape_style(shape), shape_box(shape), cell_id=self.ids[("container", index)])
+            for text in container.texts:
+                self.text_cell(text, cell_id, (shape.x, shape.y))
+            for stroke in container.child_strokes:
+                self.stroke_cell(stroke, cell_id, (shape.x, shape.y))
+        for connector in layout.connectors:
+            edge_id = self.stroke_cell(connector.stroke, source=connector.source, target=connector.target)
+            for text, pill in connector.labels:
+                self.edge_label(connector, edge_id, text, pill)
+        for index, node in enumerate(layout.nodes):
+            self.node_cell(("node", index), node)
+        for text in layout.free_texts:
+            self.text_cell(text)
+        return self.cells
+
+
+def _glyph_box(text: Text) -> Box:
+    """Geometry for a text cell: top-aligned so the first baseline lands where the SVG put it."""
+    left, _, right, _ = text_box(text)
+    first, last = text.lines[0], text.lines[-1]
+    return (left, first.y - text.size * 0.95, right, last.y + text.size * 0.3)
+
+
+def _project(polyline: list[Point], point: Point) -> tuple[float, Point, float]:
+    """Distance along the polyline of its point nearest to `point`, that point, and the total length."""
+    best: tuple[float, float, Point] | None = None
+    total = 0.0
+    for a, b in zip(polyline, polyline[1:]):
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        length = math.hypot(dx, dy)
+        t = 0.0 if length == 0 else max(0.0, min(1.0, ((point[0] - a[0]) * dx + (point[1] - a[1]) * dy) / length ** 2))
+        nearest = (a[0] + t * dx, a[1] + t * dy)
+        gap = math.hypot(point[0] - nearest[0], point[1] - nearest[1])
+        if best is None or gap < best[0]:
+            best = (gap, total + t * length, nearest)
+        total += length
+    assert best is not None
+    return best[1], best[2], total
+
+
+def _polygon_kind(shape: Shape) -> str | None:
+    points = shape.points
+    x0, y0, x1, y1 = shape.x, shape.y, shape.x + shape.w, shape.y + shape.h
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+
+    def near(a: float, b: float) -> bool:
+        return abs(a - b) <= 0.5
+
+    if shape.kind == "polygon" and len(points) == 4:
+        expected = [(cx, y0), (x1, cy), (cx, y1), (x0, cy)]
+        if all(any(near(p[0], e[0]) and near(p[1], e[1]) for p in points) for e in expected):
+            return "rhombus"
+    if shape.kind == "polygon" and len(points) == 3:
+        xs = sorted(p[0] for p in points)
+        ys = sorted(p[1] for p in points)
+        if near(xs[0], xs[1]) and not near(xs[1], xs[2]):
+            return "east"
+        if near(xs[1], xs[2]) and not near(xs[0], xs[1]):
+            return "west"
+        if near(ys[0], ys[1]) and not near(ys[1], ys[2]):
+            return "south"
+        if near(ys[1], ys[2]) and not near(ys[0], ys[1]):
+            return "north"
+    return None
+
+
+def _stencil(shape: Shape) -> str:
+    """draw.io stencil(...) for an arbitrary outline: deflate-raw + base64 of URI-encoded stencil XML."""
+    steps = []
+    for position, (px, py) in enumerate(shape.points):
+        tag = "move" if position == 0 else "line"
+        steps.append(f'<{tag} x="{fmt(px - shape.x)}" y="{fmt(py - shape.y)}"/>')
+    xml = (f'<shape w="{fmt(shape.w)}" h="{fmt(shape.h)}" aspect="variable" strokewidth="inherit">'
+           f'<foreground><path>{"".join(steps)}<close/></path><fillstroke/></foreground></shape>')
+    compressor = zlib.compressobj(9, zlib.DEFLATED, -15)
+    packed = compressor.compress(urllib.parse.quote(xml, safe="~()*!.'").encode("ascii")) + compressor.flush()
+    return f"stencil({base64.b64encode(packed).decode('ascii')})"
+
+
+def page_xml(layout: Layout, name: str, page: int, width: float, height: float, defaults: TextDefaults) -> str:
+    cells = PageWriter(layout, page, defaults).write()
+    return (
+        f'<diagram id="p{page}" name="{html_lib.escape(name)}">'
+        f'<mxGraphModel dx="0" dy="0" grid="0" gridSize="8" guides="1" tooltips="1" connect="1" arrows="1" '
+        f'fold="1" page="1" pageScale="1" pageWidth="{fmt(width)}" pageHeight="{fmt(height)}" '
+        f'background="{html_lib.escape(composite(layout.paper, "#ffffff"))}" math="0" shadow="0">'
+        '<root><mxCell id="0"/><mxCell id="1" parent="0"/>' + "".join(cells) + "</root></mxGraphModel></diagram>"
+    )
+
+
 def convert(html: str, source_name: str) -> str:
     """Convert source HTML to a draw.io document string."""
+    defaults = text_defaults(html)
     pages = []
     for index, (start, end) in enumerate(live_svg_spans(html), start=1):
         root = parse_svg(html[start:end])
         check_supported(html, start, root, source_name)
-        pages.append(f'<diagram id="p{index}" name="Page {index}"><mxGraphModel><root>'
-                     f'<mxCell id="0"/><mxCell id="1" parent="0"/></root></mxGraphModel></diagram>')
-    return '<mxfile host="diagram-design">' + "".join(pages) + "</mxfile>\n"
+        scene = collect(root)
+        name = (scene.title or "").strip() or f"Page {index}"
+        pages.append(page_xml(classify(scene), name, index, scene.width, scene.height, defaults))
+    document = '<mxfile host="diagram-design">' + "".join(pages) + "</mxfile>\n"
+    try:
+        ET.fromstring(document)
+    except ET.ParseError as exc:
+        raise DrawioExportError(f"generated draw.io document is not well-formed XML: {exc}") from exc
+    return document
 
 
 def main(argv: list[str] | None = None) -> int:
