@@ -653,5 +653,66 @@ class ExportDrawioEmitTests(unittest.TestCase):
         self.assertGreater(len(stencil), len("stencil()"))
 
 
+# The diagram types the export supports, and the class-styled ones it refuses.
+# references/export-drawio.md lists the same names.
+SUPPORTED_TYPES = ("architecture", "architecture-containment", "architecture-delta", "flowchart",
+                   "swimlane", "swimlane-long", "state", "sequence", "deployment", "er")
+CSS_STYLED_TYPES = ("data-flow", "process", "medallion", "it-state", "dp-integration", "dp-security-matrix")
+
+
+def type_examples(name: str) -> list[Path]:
+    variants = (f"example-{name}.html", f"example-{name}-dark.html", f"example-{name}-full.html")
+    return [ASSETS / variant for variant in variants if (ASSETS / variant).is_file()]
+
+
+class ExportDrawioExamplesTests(TempDirTestCase):
+    def test_every_supported_type_has_an_example(self) -> None:
+        for name in SUPPORTED_TYPES + CSS_STYLED_TYPES:
+            with self.subTest(name=name):
+                self.assertTrue(type_examples(name))
+
+    def test_supported_examples_convert_faithfully(self) -> None:
+        for name in SUPPORTED_TYPES:
+            for path in type_examples(name):
+                with self.subTest(example=path.name):
+                    out = self.tmp / (path.stem + ".drawio")
+                    code, _, err = run(str(path), str(out))
+                    self.assertEqual(code, 0, err)
+                    document = out.read_text(encoding="utf-8")
+                    self.assertNotIn("rgba(", document)
+                    self.assertNotIn("fontSource", document)
+                    html = path.read_text(encoding="utf-8")
+                    self.assertEqual(len(ET.fromstring(document).findall("diagram")), len(H.extract_live_svgs(html)))
+
+    def test_supported_examples_attach_every_touching_arrow_and_pill(self) -> None:
+        for name in SUPPORTED_TYPES:
+            for path in type_examples(name):
+                html = path.read_text(encoding="utf-8")
+                for fragment in H.extract_live_svgs(html):
+                    scene_ = H.collect(H.parse_svg(fragment))
+                    result = H.classify(scene_)
+                    # Every visible shape except paper-coloured masks and pills is a valid target.
+                    targets = [s for s in scene_.shapes if s not in result.background and not (
+                        s.paint.stroke is None and H._same_color(s.paint.fill, result.paper))]
+                    with self.subTest(example=path.name):
+                        for connector in result.connectors:
+                            stroke = connector.stroke
+                            if stroke.marker_start is None and stroke.marker_end is None:
+                                continue
+                            for end, ref in ((stroke.start, connector.source), (stroke.end, connector.target)):
+                                if any(H._touches(end, shape) for shape in targets):
+                                    self.assertIsNotNone(ref, f"arrow end {end} touches a shape but is loose")
+                        loose_pills = [t.lines[0].text for t in result.free_texts if t.index in result.pills]
+                        self.assertEqual(loose_pills, [])
+
+    def test_css_styled_examples_are_refused(self) -> None:
+        for name in CSS_STYLED_TYPES:
+            for path in type_examples(name):
+                with self.subTest(example=path.name):
+                    code, _, err = run(str(path), str(self.tmp / (path.stem + ".drawio")))
+                    self.assertEqual(code, 2)
+                    self.assertIn("CSS-styled diagrams are not supported", err)
+
+
 if __name__ == "__main__":
     unittest.main()
