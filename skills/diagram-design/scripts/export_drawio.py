@@ -17,6 +17,7 @@ import re
 import sys
 import types
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass
 from pathlib import Path
 
 MAX_INPUT_BYTES = 8 * 1024 * 1024
@@ -344,6 +345,362 @@ def parse_svg(fragment: str) -> ET.Element:
     if count > MAX_ELEMENTS:
         raise DrawioExportError(f"diagram has {count} elements; maximum is {MAX_ELEMENTS}")
     return root
+
+
+# --- Primitive collection ----------------------------------------------------
+
+MAX_PATH_TOKENS = 10_000
+Point = tuple[float, float]
+PATH_TOKEN_RE = re.compile(rf"([MmLlHhVvQqCcAaZz])|({NUMBER_RE.pattern})|([\s,]+)|(.)")
+PATH_ARITY = {"M": 2, "L": 2, "H": 1, "V": 1, "Q": 4, "C": 6, "A": 7, "Z": 0}
+SKIPPED_SUBTREES = frozenset({
+    "defs", "marker", "pattern", "title", "desc", "clippath", "mask", "symbol", "lineargradient",
+    "radialgradient", "filter", "metadata", "style", "script",
+})
+INHERITED_ATTRIBUTES = (
+    "fill", "stroke", "stroke-width", "stroke-dasharray", "font-family", "font-size", "font-weight",
+    "font-style", "text-anchor", "letter-spacing", "visibility",
+)
+MARKER_URL_RE = re.compile(r"url\(\s*[\"']?#([^\"')\s]+)[\"']?\s*\)")
+
+
+@dataclass(frozen=True)
+class Paint:
+    fill: str | None
+    stroke: str | None
+    stroke_width: float
+    dash: str | None
+    opacity: float
+
+
+@dataclass(frozen=True)
+class Shape:
+    index: int
+    kind: str  # "rect" | "ellipse" | "polygon" | "path"
+    x: float
+    y: float
+    w: float
+    h: float
+    rx: float
+    points: tuple[Point, ...]
+    paint: Paint
+
+
+@dataclass(frozen=True)
+class TextLine:
+    text: str
+    x: float
+    y: float
+
+
+@dataclass(frozen=True)
+class Text:
+    index: int
+    lines: tuple[TextLine, ...]
+    anchor: str  # "start" | "middle" | "end"
+    family: str | None
+    size: float
+    weight: str | None
+    italic: bool
+    fill: str | None
+    letter_spacing: str | None
+
+
+@dataclass(frozen=True)
+class Stroke:
+    index: int
+    start: Point
+    end: Point
+    corners: tuple[Point, ...]
+    curve_controls: tuple[Point, ...]
+    hop: bool
+    paint: Paint
+    marker_start: str | None
+    marker_end: str | None
+
+
+@dataclass(frozen=True)
+class Scene:
+    width: float
+    height: float
+    title: str | None
+    shapes: list[Shape]
+    texts: list[Text]
+    strokes: list[Stroke]
+
+
+@dataclass(frozen=True)
+class PathGeometry:
+    start: Point
+    end: Point
+    corners: tuple[Point, ...]
+    curve_controls: tuple[Point, ...]
+    hop: bool
+    closed: bool
+    points: tuple[Point, ...]
+
+
+def _path_commands(d: str) -> list[tuple[str, list[float]]]:
+    tokens: list[str | float] = []
+    for command, value, separator, other in PATH_TOKEN_RE.findall(d):
+        if other:
+            raise DrawioExportError(f"malformed path data: unexpected {other!r}")
+        if command:
+            tokens.append(command)
+        elif value:
+            tokens.append(value)
+    if len(tokens) > MAX_PATH_TOKENS:
+        raise DrawioExportError(f"path has {len(tokens)} tokens; maximum is {MAX_PATH_TOKENS}")
+    commands: list[tuple[str, list[float]]] = []
+    index = 0
+    while index < len(tokens):
+        command = tokens[index]
+        if command not in PATH_ARITY and command.upper() not in PATH_ARITY:
+            raise DrawioExportError("malformed path data: expected a command")
+        index += 1
+        arity = PATH_ARITY[command.upper()]
+        if arity == 0:
+            commands.append((command, []))
+            continue
+        first = True
+        while first or (index < len(tokens) and tokens[index] not in PATH_ARITY and tokens[index].upper() not in PATH_ARITY):
+            args = tokens[index:index + arity]
+            if len(args) < arity or any(arg.upper() in PATH_ARITY for arg in args):
+                raise DrawioExportError("malformed path data: missing coordinates")
+            commands.append((command, [number(arg) for arg in args]))
+            index += arity
+            # A moveto's extra coordinate pairs are implicit linetos.
+            command = {"M": "L", "m": "l"}.get(command, command)
+            first = False
+    if not commands or commands[0][0] not in "Mm":
+        raise DrawioExportError("malformed path data: must start with a moveto")
+    return commands
+
+
+def parse_path(d: str) -> PathGeometry:
+    """Reduce SVG path data to endpoints, corner waypoints and curve controls."""
+    cur: Point = (0.0, 0.0)
+    subpath: Point = (0.0, 0.0)
+    points: list[Point] = []
+    segments: list[tuple[str, Point, Point | None]] = []  # (kind, end, control)
+    controls: list[Point] = []
+    hop = closed = False
+    for command, args in _path_commands(d):
+        upper = command.upper()
+        relative = command.islower()
+        ox, oy = cur if relative else (0.0, 0.0)
+        if upper == "M":
+            cur = subpath = (ox + args[0], oy + args[1])
+            points.append(cur)
+            continue
+        if upper == "Z":
+            closed = True
+            cur = subpath
+            continue
+        if upper == "H":
+            cur = (ox + args[0] if relative else args[0], cur[1])
+            segments.append(("line", cur, None))
+        elif upper == "V":
+            cur = (cur[0], oy + args[0] if relative else args[0])
+            segments.append(("line", cur, None))
+        elif upper == "L":
+            cur = (ox + args[0], oy + args[1])
+            segments.append(("line", cur, None))
+        elif upper == "Q":
+            control = (ox + args[0], oy + args[1])
+            cur = (ox + args[2], oy + args[3])
+            segments.append(("corner", cur, control))
+        elif upper == "C":
+            controls.extend([(ox + args[0], oy + args[1]), (ox + args[2], oy + args[3])])
+            cur = (ox + args[4], oy + args[5])
+            segments.append(("curve", cur, None))
+        else:  # A: an arc hop over a crossing connector keeps the line straight
+            hop = True
+            cur = (ox + args[5], oy + args[6])
+            segments.append(("arc", cur, None))
+        points.append(cur)
+    corners: list[Point] = []
+    previous = points[0]
+    for position, (kind, end, control) in enumerate(segments):
+        if kind == "corner":
+            corners.append(control)
+        elif kind == "line" and position + 1 < len(segments) and segments[position + 1][0] == "line":
+            following = segments[position + 1][1]
+            turn = (end[0] - previous[0]) * (following[1] - end[1]) - (end[1] - previous[1]) * (following[0] - end[0])
+            if turn != 0:
+                corners.append(end)
+        previous = end
+    return PathGeometry(points[0], cur, tuple(corners), tuple(controls), hop, closed, tuple(points))
+
+
+def _font_family(value: str | None) -> str | None:
+    if not value:
+        return None
+    first = value.split(",")[0].strip().strip("'\"").strip()
+    return first or None
+
+
+def _marker_kinds(root: ET.Element) -> dict[str, str | None]:
+    kinds: dict[str, str | None] = {}
+    for marker in root.iter():
+        if local_name(marker.tag) != "marker" or not marker.get("id"):
+            continue
+        kind = None
+        for child in marker:
+            name = local_name(child.tag)
+            if name in ("circle", "ellipse"):
+                kind = "oval"
+            elif name == "polygon":
+                count = len(_point_list(child.get("points", "")))
+                kind = {3: "block", 4: "diamond"}.get(count)
+            elif name == "path":
+                count = len(parse_path(child.get("d", "M 0 0")).points)
+                kind = {3: "block", 4: "diamond"}.get(count)
+            else:
+                continue
+            break
+        kinds[marker.get("id")] = kind
+    return kinds
+
+
+def _point_list(value: str) -> list[Point]:
+    numbers = [number(token) for token in re.split(r"[\s,]+", value.strip()) if token]
+    if len(numbers) % 2:
+        raise DrawioExportError("malformed points list")
+    return [(numbers[i], numbers[i + 1]) for i in range(0, len(numbers), 2)]
+
+
+def _length(value: str | None, axis: float, default: float = 0.0) -> float:
+    if value is not None and value.strip().endswith("%"):
+        return number(value.strip()[:-1]) * axis / 100
+    return number(value, default)
+
+
+def collect(root: ET.Element) -> Scene:
+    """Flatten the drawn SVG primitives into absolute, viewBox-relative coordinates."""
+    ox, oy, width, height = (number(token) for token in re.split(r"[\s,]+", root.get("viewBox", "").strip()))
+    title = next((child.text for child in root if local_name(child.tag) == "title"), None)
+    markers = _marker_kinds(root)
+    shapes: list[Shape] = []
+    texts: list[Text] = []
+    strokes: list[Stroke] = []
+    counter = iter(range(1_000_000))
+
+    def marker(value: str | None) -> str | None:
+        match = MARKER_URL_RE.search(value or "")
+        return markers.get(match.group(1)) if match else None
+
+    def walk(element: ET.Element, tx: float, ty: float, inherited: dict[str, str], opacity: float) -> None:
+        name = local_name(element.tag).lower()
+        if name in SKIPPED_SUBTREES or element.get("display", "").strip() == "none":
+            return
+        element_opacity = number(element.get("opacity"), 1.0)
+        if element_opacity <= 0:
+            return
+        opacity *= element_opacity
+        attrs = dict(inherited)
+        for key in INHERITED_ATTRIBUTES:
+            if element.get(key) is not None:
+                attrs[key] = element.get(key).strip()
+        for dx, dy in re.findall(rf"translate\(\s*({NUMBER_RE.pattern})(?:\s*,?\s*({NUMBER_RE.pattern}))?\s*\)",
+                                 element.get("transform", "")):
+            tx += number(dx)
+            ty += number(dy or "0")
+        if name in ("g", "svg"):
+            for child in element:
+                walk(child, tx, ty, attrs, opacity)
+            return
+        if name == "text":
+            texts.extend(_text(element, attrs, tx - ox, ty - oy, next(counter)))
+            return
+        if attrs.get("visibility") in ("hidden", "collapse"):
+            return
+        fill = attrs.get("fill", "#000000")
+        stroke = attrs.get("stroke")
+        stroke = None if stroke in (None, "none") else stroke
+        paint = Paint(fill, stroke, number(attrs.get("stroke-width"), 1.0), attrs.get("stroke-dasharray"), round(opacity, 4))
+
+        def shape(kind: str, x: float, y: float, w: float, h: float, rx: float = 0.0, points: tuple[Point, ...] = ()) -> None:
+            if fill == "none" and stroke is None:
+                return
+            moved = tuple((px + tx - ox, py + ty - oy) for px, py in points)
+            shapes.append(Shape(next(counter), kind, x + tx - ox, y + ty - oy, w, h, rx, moved, paint))
+
+        def line(start: Point, end: Point, corners=(), controls=(), hop: bool = False) -> None:
+            if stroke is None:
+                return
+
+            def move(point: Point) -> Point:
+                return (point[0] + tx - ox, point[1] + ty - oy)
+
+            strokes.append(Stroke(next(counter), move(start), move(end), tuple(map(move, corners)),
+                                  tuple(map(move, controls)), hop, paint,
+                                  marker(element.get("marker-start")), marker(element.get("marker-end"))))
+
+        if name == "rect":
+            rx = element.get("rx") or element.get("ry")
+            shape("rect", _length(element.get("x"), width), _length(element.get("y"), height),
+                  _length(element.get("width"), width), _length(element.get("height"), height), number(rx))
+        elif name in ("circle", "ellipse"):
+            cx, cy = number(element.get("cx")), number(element.get("cy"))
+            rx = number(element.get("r") if name == "circle" else element.get("rx"))
+            ry = number(element.get("r") if name == "circle" else element.get("ry"))
+            shape("ellipse", cx - rx, cy - ry, 2 * rx, 2 * ry)
+        elif name == "polygon":
+            points = _point_list(element.get("points", ""))
+            if points:
+                xs, ys = [p[0] for p in points], [p[1] for p in points]
+                shape("polygon", min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys), points=tuple(points))
+        elif name == "line":
+            line((number(element.get("x1")), number(element.get("y1"))),
+                 (number(element.get("x2")), number(element.get("y2"))))
+        elif name in ("polyline", "path"):
+            if name == "path":
+                geometry = parse_path(element.get("d", ""))
+            else:
+                points = tuple(_point_list(element.get("points", "")))
+                if len(points) < 2:
+                    return
+                geometry = PathGeometry(points[0], points[-1], points[1:-1], (), False, points[0] == points[-1], points)
+            if geometry.closed and fill != "none":
+                xs, ys = [p[0] for p in geometry.points], [p[1] for p in geometry.points]
+                shape("path", min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys), points=geometry.points)
+            else:
+                line(geometry.start, geometry.end, geometry.corners, geometry.curve_controls, geometry.hop)
+
+    walk(root, 0.0, 0.0, {}, 1.0)
+    return Scene(width, height, title, shapes, texts, strokes)
+
+
+def _text(element: ET.Element, attrs: dict[str, str], dx: float, dy: float, index: int) -> list[Text]:
+    if attrs.get("visibility") in ("hidden", "collapse") or attrs.get("fill") == "none":
+        return []
+    x, y = number(element.get("x")), number(element.get("y"))
+    lines: list[TextLine] = []
+    if element.text and element.text.strip():
+        lines.append(TextLine(element.text, x + dx, y + dy))
+    for child in element:
+        if local_name(child.tag) != "tspan":
+            continue
+        x = number(child.get("x"), x) + number(child.get("dx"))
+        y = number(child.get("y"), y) + number(child.get("dy"))
+        content = "".join(child.itertext())
+        if content.strip():
+            lines.append(TextLine(content, x + dx, y + dy))
+    if not lines:
+        return []
+    anchor = attrs.get("text-anchor", "start")
+    return [Text(
+        index,
+        tuple(lines),
+        anchor if anchor in ("start", "middle", "end") else "start",
+        _font_family(attrs.get("font-family")),
+        number(attrs.get("font-size"), 16.0),
+        attrs.get("font-weight"),
+        attrs.get("font-style") == "italic",
+        attrs.get("fill"),
+        attrs.get("letter-spacing"),
+    )]
 
 
 def convert(html: str, source_name: str) -> str:

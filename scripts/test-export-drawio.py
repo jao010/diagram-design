@@ -11,6 +11,7 @@ import contextlib
 import importlib.util
 import io
 import shutil
+import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -26,6 +27,8 @@ def load_helper():
     if spec is None or spec.loader is None:
         raise RuntimeError(f"cannot load {HELPER}")
     module = importlib.util.module_from_spec(spec)
+    # dataclasses resolves annotations through sys.modules.
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -254,6 +257,125 @@ class ExportDrawioGateTests(TempDirTestCase):
         for name in ("html_tokens", "_html_css_rules", "selector_list_parts", "_rewrite_start_tags"):
             with self.subTest(name=name):
                 self.assertTrue(callable(getattr(export_svg, name, None)))
+
+
+def scene(svg: str):
+    return H.collect(H.parse_svg(svg))
+
+
+ARROW_DEFS = (
+    "<defs>"
+    '<marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>'
+    '<marker id="dot" markerWidth="6" markerHeight="6" refX="3" refY="3"><circle cx="3" cy="3" r="2" fill="#4f5d75"/></marker>'
+    '<marker id="gem" markerWidth="8" markerHeight="8" refX="4" refY="4"><polygon points="0 4, 4 0, 8 4, 4 8" fill="#4f5d75"/></marker>'
+    "</defs>"
+)
+
+
+class ExportDrawioCollectTests(unittest.TestCase):
+    def test_parse_path_orthogonal_with_rounded_corners(self) -> None:
+        g = H.parse_path("M 216,256 H 344 Q 352,256 352,264 V 360")
+        self.assertEqual((g.start, g.end, g.corners), ((216, 256), (352, 360), ((352, 256),)))
+        self.assertFalse(g.closed)
+
+    def test_parse_path_relative_and_implicit_repeats(self) -> None:
+        g = H.parse_path("m10 10 l5 0 5 5")
+        self.assertEqual((g.start, g.end), ((10, 10), (20, 15)))
+        self.assertEqual(g.corners, ((15, 10),))
+
+    def test_parse_path_implicit_lineto_after_moveto(self) -> None:
+        g = H.parse_path("M 588 284 L 624 284 L 624 316 L 588 316")
+        self.assertEqual(g.end, (588, 316))
+        self.assertEqual(g.corners, ((624, 284), (624, 316)))
+
+    def test_parse_path_arc_hop_sets_flag(self) -> None:
+        g = H.parse_path("M 640,296 V 344 Q 640,352 648,352 H 888 a 8,8 0 0,1 16,0 H 1112 Q 1120,352 1120,360 V 400")
+        self.assertTrue(g.hop)
+        self.assertEqual(g.corners, ((640, 352), (1120, 352)))
+        self.assertEqual(g.end, (1120, 400))
+
+    def test_parse_path_cubic_records_controls(self) -> None:
+        g = H.parse_path("M 420 160 C 420 96, 200 96, 200 160")
+        self.assertEqual((g.start, g.end), ((420, 160), (200, 160)))
+        self.assertEqual(g.curve_controls, ((420, 96), (200, 96)))
+
+    def test_parse_path_closed(self) -> None:
+        g = H.parse_path("M 0 0 H 10 V 10 Z")
+        self.assertTrue(g.closed)
+        self.assertEqual(g.points, ((0, 0), (10, 0), (10, 10)))
+
+    def test_path_token_cap(self) -> None:
+        with self.assertRaisesRegex(H.DrawioExportError, "path has 10003 tokens; maximum is 10000"):
+            H.parse_path("M 0 0" + " 1" * 10_000)
+
+    def test_malformed_path_is_refused(self) -> None:
+        for d in ("L 1 1", "M 0", "M 0 0 X 1", "M 0 0 L 1e400 0"):
+            with self.subTest(d=d):
+                with self.assertRaises(H.DrawioExportError):
+                    H.parse_path(d)
+
+    def test_translate_accumulates_through_nested_groups(self) -> None:
+        s = scene('<svg viewBox="0 0 100 100"><g transform="translate(10,0)"><g transform="translate(5 5)">'
+                  '<rect x="1" y="0" width="4" height="4" fill="#fff"/></g></g></svg>')
+        self.assertEqual((s.shapes[0].x, s.shapes[0].y), (16, 5))
+
+    def test_hidden_elements_are_skipped(self) -> None:
+        s = scene('<svg viewBox="0 0 100 100">'
+                  '<rect display="none" width="4" height="4" fill="#fff"/>'
+                  '<rect visibility="hidden" width="4" height="4" fill="#fff"/>'
+                  '<g opacity="0"><rect width="4" height="4" fill="#fff"/></g>'
+                  '<rect width="4" height="4" fill="none" stroke="none"/>'
+                  '<rect x="9" width="4" height="4" fill="#fff"/></svg>')
+        self.assertEqual([shape.x for shape in s.shapes], [9])
+
+    def test_viewbox_origin_is_subtracted(self) -> None:
+        s = scene('<svg viewBox="0 48 100 100"><rect x="0" y="58" width="4" height="4" fill="#fff"/></svg>')
+        self.assertEqual(s.shapes[0].y, 10)
+        self.assertEqual((s.width, s.height), (100, 100))
+
+    def test_full_canvas_percent_rect_resolves_against_viewbox(self) -> None:
+        s = scene('<svg viewBox="0 48 1280 680"><rect y="48" width="100%" height="100%" fill="#f5f5f5"/></svg>')
+        shape = s.shapes[0]
+        self.assertEqual((shape.x, shape.y, shape.w, shape.h), (0, 0, 1280, 680))
+
+    def test_closed_filled_path_is_shape_open_path_is_stroke(self) -> None:
+        s = scene('<svg viewBox="0 0 100 100"><path d="M 0 0 H 10 V 10 Z" fill="#fff"/>'
+                  '<path d="M 0 50 H 40" fill="none" stroke="#000"/></svg>')
+        self.assertEqual([shape.kind for shape in s.shapes], ["path"])
+        self.assertEqual(len(s.strokes), 1)
+        self.assertEqual(s.strokes[0].end, (40, 50))
+
+    def test_markers_resolve_to_arrow_kinds(self) -> None:
+        s = scene(f'<svg viewBox="0 0 100 100">{ARROW_DEFS}'
+                  '<line x1="0" y1="0" x2="10" y2="0" stroke="#000" marker-end="url(#arrow)"/>'
+                  '<line x1="0" y1="5" x2="10" y2="5" stroke="#000" marker-start="url(#dot)"/>'
+                  '<line x1="0" y1="9" x2="10" y2="9" stroke="#000" marker-end="url(&quot;#gem&quot;)"/></svg>')
+        self.assertEqual([(t.marker_start, t.marker_end) for t in s.strokes],
+                         [(None, "block"), ("oval", None), (None, "diamond")])
+
+    def test_defs_markers_and_patterns_are_not_drawn(self) -> None:
+        s = scene(f'<svg viewBox="0 0 100 100">{ARROW_DEFS}<pattern id="p"><circle cx="1" cy="1" r="1" fill="#000"/></pattern></svg>')
+        self.assertEqual((s.shapes, s.strokes, s.texts), ([], [], []))
+
+    def test_tspans_become_lines(self) -> None:
+        s = scene('<svg viewBox="0 0 100 100"><text x="40" y="108" fill="#4f5d75" font-size="14" font-style="italic" '
+                  'font-family="\'Instrument Serif\', serif" text-anchor="end"><tspan x="40" dy="0">One;</tspan>'
+                  '<tspan x="40" dy="18">two.</tspan></text></svg>')
+        text = s.texts[0]
+        self.assertEqual([(line.text, line.x, line.y) for line in text.lines], [("One;", 40, 108), ("two.", 40, 126)])
+        self.assertEqual((text.anchor, text.family, text.size, text.italic), ("end", "Instrument Serif", 14, True))
+
+    def test_shape_paint_and_geometry(self) -> None:
+        s = scene('<svg viewBox="0 0 100 100"><rect x="1" y="2" width="30" height="20" rx="6" fill="rgba(45,49,66,0.03)" '
+                  'stroke="#2d3142" stroke-width="1.2" stroke-dasharray="4,3"/>'
+                  '<circle cx="50" cy="50" r="4" fill="#000"/>'
+                  '<polygon points="500,192 600,240 500,288 400,240" fill="#fff"/></svg>')
+        rect, circle, polygon = s.shapes
+        self.assertEqual((rect.kind, rect.x, rect.y, rect.w, rect.h, rect.rx), ("rect", 1, 2, 30, 20, 6))
+        self.assertEqual(rect.paint, H.Paint("rgba(45,49,66,0.03)", "#2d3142", 1.2, "4,3", 1.0))
+        self.assertEqual((circle.kind, circle.x, circle.y, circle.w, circle.h), ("ellipse", 46, 46, 8, 8))
+        self.assertEqual((polygon.kind, polygon.x, polygon.w), ("polygon", 400, 200))
+        self.assertEqual(len(polygon.points), 4)
 
 
 if __name__ == "__main__":
