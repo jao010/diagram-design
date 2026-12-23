@@ -1245,9 +1245,13 @@ class PageWriter:
             blocks = []
             previous: Text | None = None
             for text in ordered:
-                gap = 0.0 if previous is None else max(0.0, text.lines[0].y - previous.lines[-1].y - text.size * 1.15)
-                blocks.append(f'<div style="margin-top:{fmt(gap)}px">{self.text_value(text)}</div>' if previous
-                              else self.text_value(text))
+                # Each block is one line box of its own size at line-height 1.2: its baseline sits
+                # 0.95 * size below its top and 0.25 * size above its bottom.
+                css = f"font-size:{fmt(text.size)}px;line-height:1.2"
+                if previous is not None:
+                    gap = text.lines[0].y - previous.lines[-1].y - 0.25 * previous.size - 0.95 * text.size
+                    css = f"margin-top:{fmt(max(0.0, gap))}px;" + css
+                blocks.append(f'<div style="{css}">{self.text_value(text)}</div>')
                 previous = text
             value = "".join(blocks)
             align = {"start": "left", "middle": "center", "end": "right"}[first.anchor]

@@ -632,6 +632,17 @@ class ExportDrawioEmitTests(unittest.TestCase):
         text = next(c for c in cells(document) if "plain" in (c.get("value") or ""))
         self.assertEqual((style_of(text)["fontColor"], style_of(text)["fontFamily"]), ("#000000", "Geist, sans-serif"))
 
+    def test_stacked_label_lines_keep_their_baseline_gaps(self) -> None:
+        body = ('<rect x="560" y="300" width="160" height="100" rx="8" fill="#ececec" stroke="#4f5d75"/>'
+                '<text x="640" y="348" fill="#2d3142" font-size="14" font-weight="600" text-anchor="middle">Archived</text>'
+                f'<text x="640" y="364" fill="#4f5d75" {MONO.replace("8", "9")} text-anchor="middle">noindex</text>'
+                f'<text x="640" y="382" fill="#4f5d75" {MONO.replace("8", "9")} text-anchor="middle">redirect</text>')
+        node = next(c for c in cells(convert_svg(body)) if "Archived" in (c.get("value") or ""))
+        # margin = baseline gap - 0.25 * previous size - 0.95 * own size, each block at line-height 1.2
+        self.assertEqual(re.findall(r"margin-top:([\d.]+)px", node.get("value")), ["3.95", "7.2"])
+        self.assertEqual(node.get("value").count("line-height:1.2"), 3)
+        self.assertEqual(style_of(node)["spacingTop"], "34.7")  # 348 - 300 - 0.95 * 14
+
     def test_font_family_keeps_its_fallback_stack(self) -> None:
         document = convert_svg('<text x="600" y="600" fill="#2d3142" font-family="\'Geist Mono\', ui-monospace, monospace">mono</text>')
         text = next(c for c in cells(document) if "mono" in (c.get("value") or ""))
