@@ -573,6 +573,7 @@ Diagrams ship as self-contained HTML, but you can export the diagram itself for 
 /export-diagram path/to/diagram.html --svg-only
 /export-diagram path/to/diagram.html --png-only --scale=3
 /export-diagram path/to/diagram.html --registry
+/export-diagram path/to/diagram.html --drawio
 ```
 
 **Claude Code:**
@@ -582,6 +583,7 @@ Diagrams ship as self-contained HTML, but you can export the diagram itself for 
 /diagram-design:export-diagram path/to/diagram.html --svg-only
 /diagram-design:export-diagram path/to/diagram.html --png-only --scale=3
 /diagram-design:export-diagram path/to/diagram.html --registry
+/diagram-design:export-diagram path/to/diagram.html --drawio
 ```
 
 Or just ask in natural language:
@@ -597,6 +599,7 @@ Or just ask in natural language:
 Both formats are diagram-only: editorial cards and headers from `-full` variants aren't included. For a screenshot of the full editorial layout, use your browser's print-to-PDF or full-page screenshot. See [`skills/diagram-design/references/export.md`](skills/diagram-design/references/export.md) for the full procedure.
 
 - **`--registry`**: for diagrams using the [traceable block decomposition](skills/diagram-design/references/semantic-patterns.md) pattern, also emits `<basename>.registry.json`, a structured projection of every block's `data-block-*` metadata. Combine with either raster format or run alone. See [`skills/diagram-design/references/export-registry.md`](skills/diagram-design/references/export-registry.md).
+- **`--drawio`**: writes `<basename>.drawio`, an editable draw.io document with one page per diagram: boxes become shapes, arrows stay attached to the boxes they connect, and labels stay editable. Covers diagrams painted with SVG attributes (architecture, flowchart, swimlane, state, sequence, deployment, ER) and refuses CSS-styled ones. Needs no browser. See [`skills/diagram-design/references/export-drawio.md`](skills/diagram-design/references/export-drawio.md).
 
 For motion-enabled HTML, export the explicit final state: open `?motion=static`, wait for `document.fonts.ready`, and confirm the motion root has `data-frame="static"` before capture. Use `?motion=step&step=N` only when a named intermediate frame was requested.
 
@@ -703,6 +706,7 @@ diagram-design/
 │       │   ├── output-spec.md        # format × size × detail level
 │       │   ├── export.md             # SVG / PNG export + sizing
 │       │   ├── export-registry.md    # block-metadata JSON sidecar export
+│       │   ├── export-drawio.md      # editable draw.io export
 │       │   ├── primitives-core.md    # exact markup for nodes, arrows, labels
 │       │   ├── layout-budget.md      # 4px grid + per-type budgets
 │       │   ├── primitive-annotation.md
@@ -771,6 +775,7 @@ diagram-design/
 │       │   ├── export_svg.py         # standalone SVG export
 │       │   ├── export_png.py         # Playwright PNG renderer
 │       │   ├── export_pdf.py         # Playwright vector PDF exporter
+│       │   ├── export_drawio.py      # editable draw.io export
 │       │   ├── mcp_server.py         # MCP server: check, render, export
 │       │   ├── report_issue.py       # drafts a scrubbed bug report or feature request
 │       │   ├── self_check.py         # packaged output self-check (runs installed)

@@ -75,6 +75,7 @@ Every validation gate below must pass before a PR is ready. They also run automa
 | README WebP previews match their PNGs, manifest, dimensions, and full-size links | `python3 scripts/test-build-readme-thumbs.py && python3 scripts/build-readme-thumbs.py --check` (requires `Pillow==13.0.0`) |
 | Packaged output self-check behaves (pass + adversarial cases, including `--offline`) | `python3 scripts/test-self-check.py` |
 | Standalone SVG export carries CSS, namespaces defs IDs, and honors `--system-fonts` | `python3 scripts/test-export-svg-standalone.py` |
+| Editable draw.io export converts supported examples and refuses CSS-styled, icon and malformed input | `python3 scripts/test-export-drawio.py` |
 | Label masks are never clipped by a node painted after them; connectors stay orthogonal, off node borders, corners, and each other, and on their own ports | `python3 scripts/verify-geometry.py --all` |
 | Label geometry checker behaves (pass + adversarial cases) | `python3 scripts/test-verify-geometry.py` |
 | Architecture delta snapshots preserve identity, ledger coverage, signatures, positions, and relationship endpoints | `python3 scripts/verify-architecture-delta.py --all` |

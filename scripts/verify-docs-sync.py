@@ -139,6 +139,7 @@ REQUIRED_PACKAGED_RUNTIME_FILES = frozenset(
         "scripts/export_svg.py",
         "scripts/export_png.py",
         "scripts/export_pdf.py",
+        "scripts/export_drawio.py",
         "scripts/report_issue.py",
         "assets/template.html",
         "assets/template-dark.html",

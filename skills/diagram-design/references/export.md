@@ -370,6 +370,10 @@ A 960-wide `viewBox` at a 1200px target is `scale=1.25`. Two rules:
 
 If the target aspect ratio doesn't match the `viewBox` aspect ratio, say so and offer to redraw at the matching preset. Padding or cropping a finished diagram to fit a frame is not an export operation — it breaks the 40px safe margin.
 
+## Editable draw.io export
+
+`--drawio` writes an editable `.drawio` document instead of a picture. It is a separate procedure with its own helper, `scripts/export_drawio.py`; follow [`export-drawio.md`](export-drawio.md).
+
 ## Edge cases
 
 - **Source is `assets/index.html`** (the gallery, multiple SVGs in one file): refuse the export and ask the user which specific diagram file they meant. Don't guess.

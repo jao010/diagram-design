@@ -96,6 +96,7 @@
       "python3 scripts/test-self-check.py",
       "python3 scripts/test-report-issue.py",
       "python3 scripts/test-export-svg-standalone.py",
+      "python3 scripts/test-export-drawio.py",
       "python3 scripts/test-mcp-server.py",
       "python3 scripts/test-check-diagrams.py",
       "python3 scripts/verify-geometry.py --all",

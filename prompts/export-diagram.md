@@ -1,17 +1,18 @@
 ---
 description: Export a diagram-design HTML file to SVG, PNG, and optionally vector PDF
-argument-hint: "<html-file> [--svg-only|--png-only|--pdf-only] [--pdf] [--page-size=a4|a3|letter] [--full-page] [--scale=N] [--output=<path>] [--registry]"
+argument-hint: "<html-file> [--svg-only|--png-only|--pdf-only] [--pdf] [--page-size=a4|a3|letter] [--full-page] [--scale=N] [--output=<path>] [--registry] [--drawio]"
 ---
 
-Export diagram HTML at `$1` to `.svg`, `.png`, or `.pdf`. Locate available `diagram-design` skill using its `SKILL.md` path advertised by Pi. Read that `SKILL.md`, then read `references/export.md` relative to its directory. Treat that reference as source of truth. Run `scripts/export_svg.py`, `scripts/export_png.py`, and `scripts/export_pdf.py` relative to the skill directory for the requested formats. Do not assume the package lives under the current working directory. If `--registry` is present, also read `references/export-registry.md` relative to the same directory and follow it to emit the metadata sidecar — a separate procedure from the SVG/PNG/PDF export above.
+Export diagram HTML at `$1` to `.svg`, `.png`, or `.pdf`. Locate available `diagram-design` skill using its `SKILL.md` path advertised by Pi. Read that `SKILL.md`, then read `references/export.md` relative to its directory. Treat that reference as source of truth. Run `scripts/export_svg.py`, `scripts/export_png.py`, and `scripts/export_pdf.py` relative to the skill directory for the requested formats. Do not assume the package lives under the current working directory. If `--registry` is present, also read `references/export-registry.md` relative to the same directory and follow it to emit the metadata sidecar — a separate procedure from the SVG/PNG/PDF export above. If `--drawio` is present, also read `references/export-drawio.md` relative to the same directory and run `scripts/export_drawio.py` to write an editable draw.io document.
 
 Full argument string: `$ARGUMENTS`
 
 ## Defaults
 
-- With no format flag (nothing, or only `--scale`/`--output`) and no `--registry`: produce both `.svg` and `.png` next to source (for example, `diagram.html` → `diagram.svg` + `diagram.png`). `--svg-only`, `--png-only`, or `--pdf-only` restricts output to that one format; `--pdf` adds `.pdf` alongside the default or chosen format(s).
+- With no format flag (nothing, or only `--scale`/`--output`) and neither `--registry` nor `--drawio`: produce both `.svg` and `.png` next to source (for example, `diagram.html` → `diagram.svg` + `diagram.png`). `--svg-only`, `--png-only`, or `--pdf-only` restricts output to that one format; `--pdf` adds `.pdf` alongside the default or chosen format(s).
 - Render PNG at `device_scale_factor=2`.
 - `--registry` given alone, with none of `--svg-only`, `--png-only`, `--pdf`, or `--pdf-only` also present, produces only the registry JSON — the SVG/PNG defaults above do not apply, and Playwright is never required. Add `--svg-only`, `--png-only`, `--pdf`, or `--pdf-only` explicitly to also get an image or PDF.
+- `--drawio` given alone, with none of `--svg-only`, `--png-only`, `--pdf`, or `--pdf-only`, produces only the `.drawio` file and never requires Playwright. Add one of those flags to also produce that format.
 
 ## Flags
 
@@ -24,6 +25,7 @@ Full argument string: `$ARGUMENTS`
 - `--scale=N` — override PNG device scale factor with a finite number from `1` to `4`, including fractional values such as `1.25`. Default `2`.
 - `--output=<path>` — override output base path; append format extension.
 - `--registry` — emit `<basename>.registry.json`, a metadata sidecar of every block's `data-block-*` attributes. Never needs Playwright. Used alone (see Defaults) it is the only output; combine with `--svg-only`, `--png-only`, `--pdf`, or `--pdf-only` to also produce an image or PDF.
+- `--drawio` — emit `<basename>.drawio`, an editable draw.io document with one page per diagram in the file. Follows `references/export-drawio.md`; never needs Playwright. Supports diagrams painted with SVG attributes (architecture, flowchart, swimlane, state, sequence, deployment, er and their variants) and refuses CSS-styled ones.
 
 ## Required behavior
 
@@ -35,5 +37,6 @@ Full argument string: `$ARGUMENTS`
 6. More than one of `--svg-only`, `--png-only`, or `--pdf-only` supplied → reject them as mutually exclusive.
 7. `--registry` requested but source has no `data-block-id` attributes → refuse; write nothing. Per the export-registry reference's edge-case section.
 8. `--registry` is the only flag given (no `--svg-only`/`--png-only`/`--pdf`/`--pdf-only`) → emit only the registry JSON; do not also produce SVG/PNG/PDF and do not check for Playwright.
+9. `--drawio` requested and the helper refuses (CSS-styled diagram, icons, unsupported transform, or an existing `.drawio`) → relay its one-line message; never overwrite an existing `.drawio` without the user's confirmation.
 
 After export, report output paths plus sizes.
