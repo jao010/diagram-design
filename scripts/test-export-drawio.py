@@ -2,7 +2,7 @@
 """Regression tests for the editable draw.io export.
 
 Covers the packaged helper at skills/diagram-design/scripts/export_drawio.py
-and the contract documented in references/export-drawio.md.
+and the contract documented in references/export.md (Editable draw.io export).
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -377,7 +378,7 @@ class ExportDrawioCollectTests(unittest.TestCase):
                   '<polygon points="500,192 600,240 500,288 400,240" fill="#fff"/></svg>')
         rect, circle, polygon = s.shapes
         self.assertEqual((rect.kind, rect.x, rect.y, rect.w, rect.h, rect.rx), ("rect", 1, 2, 30, 20, 6))
-        self.assertEqual(rect.paint, H.Paint("rgba(45,49,66,0.03)", "#2d3142", 1.2, "4,3", 1.0))
+        self.assertEqual(rect.paint, H.Paint("rgba(45,49,66,0.03)", "#2d3142", 1.2, "4 3", 1.0))
         self.assertEqual((circle.kind, circle.x, circle.y, circle.w, circle.h), ("ellipse", 46, 46, 8, 8))
         self.assertEqual((polygon.kind, polygon.x, polygon.w), ("polygon", 400, 200))
         self.assertEqual(len(polygon.points), 4)
@@ -664,8 +665,165 @@ class ExportDrawioEmitTests(unittest.TestCase):
         self.assertGreater(len(stencil), len("stencil()"))
 
 
+EVIL = "evil.example"
+
+
+class ExportDrawioHardeningTests(TempDirTestCase):
+    """Findings from the whole-branch review: injection, ReDoS, quadratic work, fidelity gaps."""
+
+    def assert_clean_or_refused(self, svg: str) -> None:
+        code, _, err, out = self.export(page(svg))
+        self.assertNotIn("Traceback", err)
+        if code == 0:
+            document = out.read_text(encoding="utf-8")
+            for needle in (EVIL, "javascript", "fontSource", "<img", "image="):
+                self.assertNotIn(needle, document)
+        else:
+            self.assertEqual(code, 2)
+
+    # C1: no attribute value reaches a draw.io style or label unvalidated.
+    def test_colour_injection_is_refused(self) -> None:
+        for paint in ('fill="red;shape=image;image=https://evil.example/a.png"',
+                      'stroke="#000;link=javascript:alert(1)"',
+                      'fill="rgba(1,2,3,x)"'):
+            with self.subTest(paint=paint):
+                code, _, err, _ = self.export(page(f'<svg viewBox="0 0 10 10"><rect width="5" height="5" {paint}/></svg>'))
+                self.assertEqual(code, 2)
+                self.assertIn("unsupported colour", err)
+
+    def test_dasharray_injection_is_refused(self) -> None:
+        svg = ('<svg viewBox="0 0 10 10"><line x1="0" y1="0" x2="9" y2="0" stroke="#000" '
+               'stroke-dasharray="4;fontSource=https%3A%2F%2Fevil.example%2Ff.css"/></svg>')
+        code, _, err, _ = self.export(page(svg))
+        self.assertEqual(code, 2)
+        self.assertIn("unsupported stroke-dasharray", err)
+
+    def test_font_values_cannot_inject_markup_or_style_keys(self) -> None:
+        for attrs in ('font-family="a&quot;&gt;&lt;img src=&quot;https://evil.example/b.png&quot;&gt;"',
+                      'font-family="Geist;fontSource=https://evil.example"',
+                      'font-weight="600;image=https://evil.example"',
+                      'letter-spacing="1px&quot;&gt;&lt;img src=x&gt;"'):
+            with self.subTest(attrs=attrs):
+                self.assert_clean_or_refused(f'<svg viewBox="0 0 100 100"><text x="10" y="50" fill="#000" {attrs}>hi</text></svg>')
+
+    def test_current_color_on_shapes_resolves_to_body_color(self) -> None:
+        document = convert_svg('<rect x="600" y="300" width="50" height="50" fill="currentColor"/>',
+                               "<style>body { color: #2d3142; }</style>")
+        rect = next(c for c in cells(document) if style_of(c).get("fillColor") not in (None, "none", "#f5f5f5"))
+        self.assertEqual(style_of(rect)["fillColor"], "#2d3142")
+
+    # C2: transform validation is linear.
+    def test_transform_validation_is_linear(self) -> None:
+        start = time.monotonic()
+        with self.assertRaises(H.DrawioExportError):
+            H.check_supported("", 0, H.parse_svg(
+                '<svg viewBox="0 0 10 10"><g transform="' + "translate(1 1) " * 40 + 'x"/></svg>'), "t.html")
+        self.assertLess(time.monotonic() - start, 1.0)
+
+    # C3: hostile but in-cap input never hangs: it converts or is refused quickly.
+    def test_dense_diagram_is_refused_quickly(self) -> None:
+        body = "".join(f'<rect x="{i % 60 * 20}" y="{i // 60 * 12}" width="18" height="10" fill="#fff" stroke="#000"/>'
+                       f'<text x="{i % 60 * 20 + 2}" y="{i // 60 * 12 + 8}" font-size="6">t{i}</text>'
+                       f'<line x1="{i % 60 * 20}" y1="0" x2="{i % 60 * 20}" y2="700" stroke="#000"/>' for i in range(3000))
+        start = time.monotonic()
+        code, _, err, _ = self.export(page(f'<svg viewBox="0 0 1280 720">{body}</svg>'))
+        self.assertLess(time.monotonic() - start, 10.0)
+        self.assertEqual(code, 2)
+        self.assertIn("too complex to convert", err)
+
+    def test_many_long_paths_with_many_labels_are_refused_quickly(self) -> None:
+        path = "M 0 0 " + " ".join(f"L {i % 2 * 500} {i}" for i in range(1, 1500))
+        body = (f'<path d="{path}" fill="none" stroke="#000"/>' * 40
+                + "".join(f'<text x="{i}" y="{i}" font-size="6">x{i}</text>' for i in range(300)))
+        start = time.monotonic()
+        code, _, err, _ = self.export(page(f'<svg viewBox="0 0 1280 1600">{body}</svg>'))
+        self.assertLess(time.monotonic() - start, 10.0)
+        self.assertEqual(code, 2)
+        self.assertIn("too complex to convert", err)
+
+    def test_css_gate_is_fast_with_many_rules_and_elements(self) -> None:
+        rules = "".join(f".c{i} {{ fill: red; }}" for i in range(2000))
+        body = '<rect width="1" height="1" fill="#fff"/>' * 2000
+        start = time.monotonic()
+        code, _, err, _ = self.export(page(f'<svg viewBox="0 0 10 10">{body}</svg>', f"<style>{rules}</style>"))
+        self.assertLess(time.monotonic() - start, 5.0, err)
+
+    # I1: white boxes inside a zone are nodes, not tags of the zone.
+    def test_white_boxes_in_a_zone_stay_nodes(self) -> None:
+        body = ('<rect x="20" y="20" width="560" height="360" rx="8" fill="none" stroke="#000" stroke-dasharray="4,3"/>'
+                '<text x="40" y="40" font-size="9">ZONE</text>'
+                '<rect x="60" y="100" width="120" height="50" fill="#ffffff" stroke="#000"/><text x="120" y="130">Alpha</text>'
+                '<rect x="300" y="100" width="120" height="50" fill="#ffffff" stroke="#000"/><text x="350" y="130">Beta</text>'
+                f'<line x1="180" y1="125" x2="300" y2="125" stroke="#000" marker-end="url(#arrow)"/>')
+        result = H.classify(scene(f'<svg viewBox="0 0 600 400">{ARROW_DEFS}<rect width="100%" height="100%" fill="#ffffff"/>{body}</svg>'))
+        self.assertEqual(len(result.containers), 1)
+        self.assertEqual(sorted(label_texts(n.label)[0] for n in result.nodes), ["Alpha", "Beta"])
+        self.assertEqual((result.connectors[0].source, result.connectors[0].target), (("node", 0), ("node", 1)))
+
+    # I2: tspans keep their own styling, and inline tspans and tails stay on one line.
+    def test_tspan_styling_is_kept(self) -> None:
+        s = scene('<svg viewBox="0 0 100 100"><text x="10" y="20" fill="#4f5d75" font-size="8" font-family="Geist Mono">'
+                  '<tspan x="10" dy="0" fill="#2d3142" font-size="12" font-family="Geist" font-weight="600">Ledger</tspan></text></svg>')
+        (run,) = s.texts[0].lines[0].runs
+        self.assertEqual((run.fill, run.size, run.family, run.weight), ("#2d3142", 12, "Geist", "600"))
+
+    def test_inline_tspans_and_tails_join_one_line(self) -> None:
+        s = scene('<svg viewBox="0 0 100 100"><text x="10" y="20" fill="#000">Total: <tspan font-weight="bold">42</tspan> items</text></svg>')
+        (line,) = s.texts[0].lines
+        self.assertEqual(line.text, "Total: 42 items")
+        self.assertEqual([(r.text, r.weight) for r in line.runs], [("Total: ", None), ("42", "bold"), (" items", None)])
+
+    def test_unmasked_text_does_not_label_a_loose_divider(self) -> None:
+        body = ('<text x="456" y="108" fill="#4f5d75" font-size="8">CHANGED · api'
+                '<tspan x="456" y="131" fill="#2d3142" font-size="12">Orders API v1 → v2</tspan></text>'
+                '<path d="M 456 148 H 776" stroke="rgba(45,49,66,0.12)" stroke-width="0.8"/>')
+        result = layout(body)
+        self.assertEqual(result.connectors[0].labels, [])
+        self.assertEqual(label_texts(result.free_texts), ["CHANGED · api"])
+
+    # I3: fill-opacity and stroke-opacity are composited like rgba alpha.
+    def test_fill_and_stroke_opacity_are_composited(self) -> None:
+        document = convert_svg('<line x1="10" y1="600" x2="900" y2="600" stroke="#2d3142" stroke-opacity="0.10"/>'
+                               '<rect x="600" y="300" width="50" height="50" fill="#bf4520" fill-opacity="0.5" stroke="#000"/>')
+        styles = [style_of(c) for c in cells(document)]
+        self.assertTrue(any(s.get("strokeColor") == "#e1e1e3" for s in styles))  # round(c*0.1 + 245*0.9)
+        self.assertTrue(any(s.get("fillColor") == "#da9d8b" for s in styles))
+
+    # I4: CSS the gate could not see before.
+    def test_ancestor_style_attribute_painting_is_refused(self) -> None:
+        html = page(f'<div style="fill:red;stroke:blue">{MINIMAL_SVG}</div>')
+        code, _, err, _ = self.export(html)
+        self.assertEqual(code, 2)
+        self.assertIn(CSS_REFUSAL, err)
+
+    def test_external_stylesheets_are_refused(self) -> None:
+        for head in ("<style>@import url(t.css);</style>", '<link rel="stylesheet" href="t.css">'):
+            with self.subTest(head=head):
+                code, _, err, _ = self.export(page(MINIMAL_SVG, head))
+                self.assertEqual(code, 2)
+                self.assertIn(CSS_REFUSAL, err)
+
+    def test_google_fonts_stylesheet_link_passes(self) -> None:
+        head = '<link href="https://fonts.googleapis.com/css2?family=Geist&amp;display=swap" rel="stylesheet">'
+        code, _, err, _ = self.export(page(MINIMAL_SVG, head))
+        self.assertEqual(code, 0, err)
+
+    # I5: links are traversed; unknown elements are refused rather than dropped.
+    def test_content_inside_links_is_kept(self) -> None:
+        s = scene('<svg viewBox="0 0 100 100"><a href="#x"><rect width="5" height="5" fill="#fff"/><text x="1" y="9">Linked</text></a></svg>')
+        self.assertEqual((len(s.shapes), [t.lines[0].text for t in s.texts]), (1, ["Linked"]))
+
+    def test_unknown_elements_are_refused(self) -> None:
+        for inner in ('<switch><rect width="5" height="5" fill="#fff"/></switch>',
+                      '<animate attributeName="fill" to="red"/>'):
+            with self.subTest(inner=inner):
+                code, _, err, _ = self.export(page(f'<svg viewBox="0 0 10 10">{inner}</svg>'))
+                self.assertEqual(code, 2)
+                self.assertIn("is not supported by the draw.io export", err)
+
+
 # The diagram types the export supports, and the class-styled ones it refuses.
-# references/export-drawio.md lists the same names.
+# references/export.md (Editable draw.io export) lists the same names.
 SUPPORTED_TYPES = ("architecture", "architecture-containment", "architecture-delta", "flowchart",
                    "swimlane", "swimlane-long", "state", "sequence", "deployment", "er")
 CSS_STYLED_TYPES = ("data-flow", "process", "medallion", "it-state", "dp-integration", "dp-security-matrix")

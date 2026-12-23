@@ -3,7 +3,7 @@ description: Export a diagram-design HTML file to SVG, PNG, and optionally vecto
 argument-hint: "<html-file> [--svg-only|--png-only|--pdf-only] [--pdf] [--page-size=a4|a3|letter] [--full-page] [--scale=N] [--output=<path>] [--registry] [--drawio]"
 ---
 
-Export diagram HTML at `$1` to `.svg`, `.png`, or `.pdf`. Locate available `diagram-design` skill using its `SKILL.md` path advertised by Pi. Read that `SKILL.md`, then read `references/export.md` relative to its directory. Treat that reference as source of truth. Run `scripts/export_svg.py`, `scripts/export_png.py`, and `scripts/export_pdf.py` relative to the skill directory for the requested formats. Do not assume the package lives under the current working directory. If `--registry` is present, also read `references/export-registry.md` relative to the same directory and follow it to emit the metadata sidecar — a separate procedure from the SVG/PNG/PDF export above. If `--drawio` is present, also read `references/export-drawio.md` relative to the same directory and run `scripts/export_drawio.py` to write an editable draw.io document.
+Export diagram HTML at `$1` to `.svg`, `.png`, or `.pdf`. Locate available `diagram-design` skill using its `SKILL.md` path advertised by Pi. Read that `SKILL.md`, then read `references/export.md` relative to its directory. Treat that reference as source of truth. Run `scripts/export_svg.py`, `scripts/export_png.py`, and `scripts/export_pdf.py` relative to the skill directory for the requested formats. Do not assume the package lives under the current working directory. If `--registry` is present, also read `references/export-registry.md` relative to the same directory and follow it to emit the metadata sidecar — a separate procedure from the SVG/PNG/PDF export above. If `--drawio` is present, also follow the "Editable draw.io export" section of `references/export.md` and run `scripts/export_drawio.py` to write an editable draw.io document.
 
 Full argument string: `$ARGUMENTS`
 
@@ -25,7 +25,7 @@ Full argument string: `$ARGUMENTS`
 - `--scale=N` — override PNG device scale factor with a finite number from `1` to `4`, including fractional values such as `1.25`. Default `2`.
 - `--output=<path>` — override output base path; append format extension.
 - `--registry` — emit `<basename>.registry.json`, a metadata sidecar of every block's `data-block-*` attributes. Never needs Playwright. Used alone (see Defaults) it is the only output; combine with `--svg-only`, `--png-only`, `--pdf`, or `--pdf-only` to also produce an image or PDF.
-- `--drawio` — emit `<basename>.drawio`, an editable draw.io document with one page per diagram in the file. Follows `references/export-drawio.md`; never needs Playwright. Supports diagrams painted with SVG attributes (architecture, flowchart, swimlane, state, sequence, deployment, er and their variants) and refuses CSS-styled ones.
+- `--drawio` — emit `<basename>.drawio`, an editable draw.io document with one page per diagram in the file. Follows the "Editable draw.io export" section of `references/export.md`; never needs Playwright. Supports diagrams painted with SVG attributes (architecture, flowchart, swimlane, state, sequence, deployment, er and their variants) and refuses CSS-styled ones.
 
 ## Required behavior
 

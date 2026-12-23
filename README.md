@@ -599,7 +599,7 @@ Or just ask in natural language:
 Both formats are diagram-only: editorial cards and headers from `-full` variants aren't included. For a screenshot of the full editorial layout, use your browser's print-to-PDF or full-page screenshot. See [`skills/diagram-design/references/export.md`](skills/diagram-design/references/export.md) for the full procedure.
 
 - **`--registry`**: for diagrams using the [traceable block decomposition](skills/diagram-design/references/semantic-patterns.md) pattern, also emits `<basename>.registry.json`, a structured projection of every block's `data-block-*` metadata. Combine with either raster format or run alone. See [`skills/diagram-design/references/export-registry.md`](skills/diagram-design/references/export-registry.md).
-- **`--drawio`**: writes `<basename>.drawio`, an editable draw.io document with one page per diagram: boxes become shapes, arrows stay attached to the boxes they connect, and labels stay editable. Covers diagrams painted with SVG attributes (architecture, flowchart, swimlane, state, sequence, deployment, ER) and refuses CSS-styled ones. Needs no browser. See [`skills/diagram-design/references/export-drawio.md`](skills/diagram-design/references/export-drawio.md).
+- **`--drawio`**: writes `<basename>.drawio`, an editable draw.io document with one page per diagram: boxes become shapes, arrows stay attached to the boxes they connect, and labels stay editable. Covers diagrams painted with SVG attributes (architecture, flowchart, swimlane, state, sequence, deployment, ER) and refuses CSS-styled ones. Needs no browser. See [`export.md` § Editable draw.io export](skills/diagram-design/references/export.md#editable-drawio-export).
 
 For motion-enabled HTML, export the explicit final state: open `?motion=static`, wait for `document.fonts.ready`, and confirm the motion root has `data-frame="static"` before capture. Use `?motion=step&step=N` only when a named intermediate frame was requested.
 
@@ -704,9 +704,8 @@ diagram-design/
 │       │   ├── import-excalidraw.md  # Excalidraw redraw procedure
 │       │   ├── import-plantuml.md    # PlantUML redraw procedure
 │       │   ├── output-spec.md        # format × size × detail level
-│       │   ├── export.md             # SVG / PNG export + sizing
+│       │   ├── export.md             # SVG / PNG / PDF / draw.io export + sizing
 │       │   ├── export-registry.md    # block-metadata JSON sidecar export
-│       │   ├── export-drawio.md      # editable draw.io export
 │       │   ├── primitives-core.md    # exact markup for nodes, arrows, labels
 │       │   ├── layout-budget.md      # 4px grid + per-type budgets
 │       │   ├── primitive-annotation.md

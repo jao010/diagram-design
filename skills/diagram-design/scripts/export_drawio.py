@@ -4,7 +4,7 @@
 Each live top-level <svg> becomes one draw.io page: boxes become vertices,
 arrows become edges attached to the boxes they touch, and labels stay
 editable. The input is untrusted: it is never rendered, fetched or executed,
-and every size is bounded. See references/export-drawio.md.
+and every size is bounded. See references/export.md (Editable draw.io export).
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ import types
 import urllib.parse
 import xml.etree.ElementTree as ET
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 MAX_INPUT_BYTES = 8 * 1024 * 1024
@@ -116,12 +116,21 @@ def extract_live_svgs(html: str) -> list[str]:
 
 NUMBER_RE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 MAX_COORDINATE = 1e6
-TRANSFORM_RE = re.compile(
-    rf"\s*(?:translate\(\s*{NUMBER_RE.pattern}(?:\s*,?\s*{NUMBER_RE.pattern})?\s*\)\s*,?\s*)+"
+# One translate() at a time, driven from Python: an unambiguous pattern per call
+# keeps a hostile transform list linear instead of backtracking exponentially.
+TRANSLATE_RE = re.compile(
+    rf"\s*translate\(\s*({NUMBER_RE.pattern})(?:(?:\s*,\s*|\s+)({NUMBER_RE.pattern}))?\s*\)\s*(?:,(?=\s*translate))?"
 )
+SUPPORTED_ELEMENTS = frozenset({
+    "svg", "g", "a", "defs", "title", "desc", "metadata", "marker", "pattern", "lineargradient",
+    "radialgradient", "stop", "clippath", "mask", "symbol", "filter", "rect", "circle", "ellipse",
+    "polygon", "polyline", "path", "line", "text", "tspan", "script",
+})
 ICON_TAGS = frozenset({"use", "image", "svg", "foreignobject"})
 CSS_REFUSAL = "CSS-styled diagrams are not supported by the draw.io export yet"
 ICON_REFUSAL = "icons (<use>, <image>, nested <svg>, <foreignObject>) are not supported by the draw.io export yet"
+FONT_STYLESHEET_PREFIX = "https://fonts.googleapis.com/"
+MAX_COMPARISONS = 2_000_000
 VOID_HTML_TAGS = frozenset({
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr",
 })
@@ -145,6 +154,20 @@ NON_PAINT_RE = re.compile(
 ROOT_LAYOUT = frozenset({"width", "height", "min-width", "max-width", "min-height", "max-height", "display", "aspect-ratio"})
 
 
+class WorkBudget:
+    """Bounds the pairwise comparisons one conversion may make, so dense input is refused, not slow."""
+
+    def __init__(self, limit: int = MAX_COMPARISONS) -> None:
+        self.left = limit
+
+    def spend(self, comparisons: int) -> None:
+        self.left -= comparisons
+        if self.left < 0:
+            raise DrawioExportError(
+                f"diagram is too complex to convert: more than {MAX_COMPARISONS} shape comparisons"
+            )
+
+
 def number(value: str | None, default: float = 0.0) -> float:
     """Parse an SVG number or px length; refuse anything non-finite or out of range."""
     if value is None:
@@ -156,6 +179,21 @@ def number(value: str | None, default: float = 0.0) -> float:
     if not math.isfinite(result) or abs(result) > MAX_COORDINATE:
         raise DrawioExportError(f"non-finite or out-of-range number: {value}")
     return result
+
+
+def translations(value: str) -> list[tuple[float, float]] | None:
+    """The offsets of a transform made only of translate() calls, or None for anything else."""
+    offsets: list[tuple[float, float]] = []
+    pos = 0
+    while pos < len(value):
+        if not value[pos:].strip():
+            break
+        match = TRANSLATE_RE.match(value, pos)
+        if match is None:
+            return None
+        offsets.append((number(match.group(1)), number(match.group(2) or "0")))
+        pos = match.end()
+    return offsets
 
 
 def local_name(tag: str) -> str:
@@ -225,7 +263,10 @@ def _subject_compound(selector: str) -> str:
     return selector[last:].strip()
 
 
-def _may_match(compound: str, element: tuple[str, str, frozenset[str]], is_document_root: bool) -> bool:
+Element = tuple[str, str, frozenset[str]]  # tag, id, classes
+
+
+def _may_match(compound: str, element: Element, is_document_root: bool) -> bool:
     """Whether a compound selector could style an element; unknown syntax counts as a match."""
     if "\\" in compound:
         return True
@@ -243,36 +284,19 @@ def _may_match(compound: str, element: tuple[str, str, frozenset[str]], is_docum
     return not (":root" in simple and not is_document_root)
 
 
-def _html_ancestors(html: str, svg_start: int) -> list[tuple[str, str, frozenset[str]]]:
-    """Open HTML elements enclosing the SVG that starts at svg_start."""
-    export_svg = load_export_svg()
-    stack: list[tuple[str, str, frozenset[str]]] = []
-    for token, _, _, _ in export_svg.html_tokens(html):
-        if token.start() >= svg_start:
-            break
-        name = (token.group("tag") or "").lower()
-        if not name or name in VOID_HTML_TAGS or token.group(0).endswith("/>"):
-            continue
-        if token.group("close"):
-            for index in range(len(stack) - 1, -1, -1):
-                if stack[index][0] == name:
-                    del stack[index:]
-                    break
-            continue
-        attrs = {
-            match.group(2).lower(): html_lib.unescape(match.group(4).strip("\"'")) if match.group(4) else ""
-            for match in export_svg.TAG_ATTR_RE.finditer(token.group(0)[token.end("tag") - token.start():])
-        }
-        stack.append((name, attrs.get("id", ""), frozenset(attrs.get("class", "").split())))
-    return stack
+@dataclass
+class DocumentCss:
+    """Everything the CSS gate needs from the page, read once per file."""
+
+    subjects: list[tuple[str, set[str], set[str]]]  # (subject compound, properties, inherited paint)
+    external: bool  # an @import or a stylesheet link other than the font one
+    ancestors: dict[int, list[tuple[Element, set[str]]]]  # svg start -> (element, its inline style props)
 
 
-def _css_paints_svg(html: str, svg_start: int, root: ET.Element) -> bool:
+def read_document_css(html: str, svg_starts: list[int]) -> DocumentCss:
     export_svg = load_export_svg()
-    svg_elements = [
-        (local_name(element.tag), element.get("id", ""), frozenset()) for element in root.iter()
-    ]
-    ancestors = _html_ancestors(html, svg_start)
+    subjects: list[tuple[str, set[str], set[str]]] = []
+    external = False
     pending = list(export_svg._html_css_rules(html))
     while pending:
         rule = pending.pop()
@@ -285,19 +309,67 @@ def _css_paints_svg(html: str, svg_start: int, root: ET.Element) -> bool:
         inherited = {name for name in properties if name in INHERITED_PAINT}
         for part in export_svg.selector_list_parts(rule.selector):
             subject = _subject_compound(part.strip())
-            if not subject:
-                continue
-            for index, element in enumerate(svg_elements):
-                if _may_match(subject, element, False) and _paints(properties, root_layout=index == 0):
-                    return True
-            if inherited and any(
-                _may_match(subject, element, index == 0) for index, element in enumerate(ancestors)
-            ):
-                return True
+            if subject:
+                subjects.append((subject, properties, inherited))
+
+    # One pass over the page tracks the open HTML elements at each SVG start.
+    ancestors: dict[int, list[tuple[Element, set[str]]]] = {}
+    targets = sorted(svg_starts)
+    stack: list[tuple[Element, set[str]]] = []
+    for token, _, body_end, _ in export_svg.html_tokens(html):
+        while targets and token.start() >= targets[0]:
+            ancestors[targets.pop(0)] = list(stack)
+        name = (token.group("tag") or "").lower()
+        # export_svg's rule tree drops brace-less statements, so look for @import directly.
+        if name == "style" and not token.group("close") and re.search(
+                r"@import\b", export_svg.strip_css_comments(html[token.end():body_end]), re.IGNORECASE):
+            external = True
+        if not name or token.group("close") and name in VOID_HTML_TAGS:
+            continue
+        if token.group("close"):
+            for index in range(len(stack) - 1, -1, -1):
+                if stack[index][0][0] == name:
+                    del stack[index:]
+                    break
+            continue
+        attrs = {
+            match.group(2).lower(): html_lib.unescape(match.group(4).strip("\"'")) if match.group(4) else ""
+            for match in export_svg.TAG_ATTR_RE.finditer(token.group(0)[token.end("tag") - token.start():])
+        }
+        if name == "link" and "stylesheet" in attrs.get("rel", "").lower().split() \
+                and not attrs.get("href", "").startswith(FONT_STYLESHEET_PREFIX):
+            external = True
+        if name in VOID_HTML_TAGS or token.group(0).endswith("/>"):
+            continue
+        element: Element = (name, attrs.get("id", ""), frozenset(attrs.get("class", "").split()))
+        stack.append((element, _declared_properties(attrs.get("style", ""))))
+    for start in targets:
+        ancestors[start] = list(stack)
+    return DocumentCss(subjects, external, ancestors)
+
+
+def _css_paints_svg(css: DocumentCss, svg_start: int, root: ET.Element, budget: WorkBudget) -> bool:
+    if css.external:
+        return True
+    ancestors = css.ancestors.get(svg_start, [])
+    if any(INHERITED_PAINT & inline for _, inline in ancestors):
+        return True
+    # Classes are already refused, so SVG elements differ only by tag and id.
+    root_element: Element = (local_name(root.tag), root.get("id", ""), frozenset())
+    others = sorted({(local_name(e.tag), e.get("id", ""), frozenset()) for e in root.iter() if e is not root})
+    budget.spend(len(css.subjects) * (len(others) + len(ancestors) + 1))
+    for subject, properties, inherited in css.subjects:
+        if _may_match(subject, root_element, False) and _paints(properties, root_layout=True):
+            return True
+        if any(_may_match(subject, element, False) for element in others) and _paints(properties):
+            return True
+        if inherited and any(_may_match(subject, element, index == 0) for index, (element, _) in enumerate(ancestors)):
+            return True
     return False
 
 
-def check_supported(html: str, svg_start: int, root: ET.Element, source_name: str) -> None:
+def check_supported(html: str, svg_start: int, root: ET.Element, source_name: str,
+                    css: DocumentCss | None = None, budget: WorkBudget | None = None) -> None:
     """Refuse diagrams this exporter cannot convert faithfully."""
     for element in root.iter():
         name = local_name(element.tag)
@@ -305,13 +377,16 @@ def check_supported(html: str, svg_start: int, root: ET.Element, source_name: st
             raise DrawioExportError(f"{source_name}: {ICON_REFUSAL}")
         if name == "style" or (element.get("class") or "").strip():
             raise DrawioExportError(f"{source_name}: {CSS_REFUSAL}")
+        if name.lower() not in SUPPORTED_ELEMENTS:
+            raise DrawioExportError(f"{source_name}: <{name}> is not supported by the draw.io export")
         style = element.get("style")
         if style and _paints(_declared_properties(style), root_layout=element is root):
             raise DrawioExportError(f"{source_name}: {CSS_REFUSAL}")
         transform = element.get("transform")
-        if transform is not None and not TRANSFORM_RE.fullmatch(transform):
+        if transform is not None and translations(transform) is None:
             raise DrawioExportError(f"{source_name}: transform '{transform}' is not supported; only translate() is")
-    if _css_paints_svg(html, svg_start, root):
+    css = css or read_document_css(html, [svg_start])
+    if _css_paints_svg(css, svg_start, root, budget or WorkBudget()):
         raise DrawioExportError(f"{source_name}: {CSS_REFUSAL}")
 
 
@@ -362,9 +437,17 @@ SKIPPED_SUBTREES = frozenset({
 })
 INHERITED_ATTRIBUTES = (
     "fill", "stroke", "stroke-width", "stroke-dasharray", "font-family", "font-size", "font-weight",
-    "font-style", "text-anchor", "letter-spacing", "visibility",
+    "font-style", "text-anchor", "letter-spacing", "visibility", "fill-opacity", "stroke-opacity",
 )
 MARKER_URL_RE = re.compile(r"url\(\s*[\"']?#([^\"')\s]+)[\"']?\s*\)")
+# Every attribute value that reaches a draw.io style or HTML label is validated here,
+# so nothing in the source can add a style key, a URL or markup to the document.
+PAINT_URL_RE = re.compile(r"url\(\s*[\"']?#[\w-]+[\"']?\s*\)")
+COLOR_NAME_RE = re.compile(r"[A-Za-z]+")
+DASH_RE = re.compile(rf"\s*(?:{NUMBER_RE.pattern})(?:px)?(?:(?:\s*,\s*|\s+)(?:{NUMBER_RE.pattern})(?:px)?)*\s*")
+FONT_NAME_RE = re.compile(r"[\w .-]+")
+FONT_WEIGHT_RE = re.compile(r"normal|bold|bolder|lighter|[1-9]00")
+LETTER_SPACING_RE = re.compile(rf"normal|(?:{NUMBER_RE.pattern})(?:em|px)?")
 
 
 @dataclass(frozen=True)
@@ -372,8 +455,10 @@ class Paint:
     fill: str | None
     stroke: str | None
     stroke_width: float
-    dash: str | None
+    dash: str | None  # space-separated numbers, or None for solid
     opacity: float
+    fill_opacity: float = 1.0
+    stroke_opacity: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -390,10 +475,25 @@ class Shape:
 
 
 @dataclass(frozen=True)
+class Run:
+    """A stretch of one line in one style: a <text> body, a <tspan> or a tail after one."""
+
+    text: str
+    family: str | None
+    size: float
+    weight: str | None
+    italic: bool
+    fill: str | None
+    letter_spacing: str | None
+    fill_opacity: float = 1.0
+
+
+@dataclass(frozen=True)
 class TextLine:
     text: str
     x: float
     y: float
+    runs: tuple[Run, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -544,11 +644,43 @@ def parse_path(d: str) -> PathGeometry:
 
 
 def _font_family(value: str | None) -> str | None:
-    """The CSS family stack without quotes, so draw.io falls back the way the browser would."""
+    """The CSS family stack without quotes, so draw.io falls back the way the browser would.
+
+    Names with anything but letters, digits, spaces, dots and hyphens are dropped.
+    """
     if not value:
         return None
     names = [name.strip().strip("'\"").strip() for name in value.split(",")]
-    return ", ".join(name for name in names if name) or None
+    return ", ".join(name for name in names if name and FONT_NAME_RE.fullmatch(name)) or None
+
+
+def paint_value(value: str | None) -> str | None:
+    """A validated SVG paint: none, currentcolor, a local url(#id), a colour, or None when unset."""
+    if value is None:
+        return None
+    text = value.strip()
+    lowered = text.lower()
+    if lowered in ("none", "transparent"):
+        return "none"
+    if lowered == "currentcolor":
+        return "currentcolor"
+    if PAINT_URL_RE.fullmatch(text) or _rgb(text) is not None:
+        return text
+    if COLOR_NAME_RE.fullmatch(text):
+        return lowered
+    raise DrawioExportError(f"unsupported colour: {text[:80]}")
+
+
+def dash_value(value: str | None) -> str | None:
+    if value is None or value.strip().lower() in ("none", "0", ""):
+        return None
+    if not DASH_RE.fullmatch(value):
+        raise DrawioExportError(f"unsupported stroke-dasharray: {value[:80]}")
+    return " ".join(fmt(number(token)) for token in re.split(r"[\s,]+", value.strip()) if token)
+
+
+def _opacity(value: str | None) -> float:
+    return max(0.0, min(1.0, number(value, 1.0)))
 
 
 def _marker_kinds(root: ET.Element) -> dict[str, str | None]:
@@ -613,11 +745,10 @@ def collect(root: ET.Element) -> Scene:
         for key in INHERITED_ATTRIBUTES:
             if element.get(key) is not None:
                 attrs[key] = element.get(key).strip()
-        for dx, dy in re.findall(rf"translate\(\s*({NUMBER_RE.pattern})(?:\s*,?\s*({NUMBER_RE.pattern}))?\s*\)",
-                                 element.get("transform", "")):
-            tx += number(dx)
-            ty += number(dy or "0")
-        if name in ("g", "svg"):
+        for dx, dy in translations(element.get("transform", "")) or []:
+            tx += dx
+            ty += dy
+        if name in ("g", "svg", "a"):
             for child in element:
                 walk(child, tx, ty, attrs, opacity)
             return
@@ -626,11 +757,11 @@ def collect(root: ET.Element) -> Scene:
             return
         if attrs.get("visibility") in ("hidden", "collapse"):
             return
-        fill = attrs.get("fill", "#000000")
-        fill = "none" if fill.lower() == "transparent" else fill
-        stroke = attrs.get("stroke")
-        stroke = None if stroke is None or stroke.lower() in ("none", "transparent") else stroke
-        paint = Paint(fill, stroke, number(attrs.get("stroke-width"), 1.0), attrs.get("stroke-dasharray"), round(opacity, 4))
+        fill = paint_value(attrs.get("fill")) or "#000000"
+        stroke = paint_value(attrs.get("stroke"))
+        stroke = None if stroke == "none" else stroke
+        paint = Paint(fill, stroke, number(attrs.get("stroke-width"), 1.0), dash_value(attrs.get("stroke-dasharray")),
+                      round(opacity, 4), _opacity(attrs.get("fill-opacity")), _opacity(attrs.get("stroke-opacity")))
 
         def shape(kind: str, x: float, y: float, w: float, h: float, rx: float = 0.0, points: tuple[Point, ...] = ()) -> None:
             if fill == "none" and stroke is None:
@@ -684,34 +815,84 @@ def collect(root: ET.Element) -> Scene:
     return Scene(width, height, title, shapes, texts, strokes)
 
 
+def _run(content: str, attrs: dict[str, str]) -> Run:
+    weight = (attrs.get("font-weight") or "").strip().lower()
+    spacing = (attrs.get("letter-spacing") or "").strip().lower()
+    fill = paint_value(attrs.get("fill"))
+    return Run(
+        content,
+        _font_family(attrs.get("font-family")),
+        number(attrs.get("font-size"), 16.0),
+        weight if FONT_WEIGHT_RE.fullmatch(weight) else None,
+        attrs.get("font-style") == "italic",
+        None if fill is None or fill.startswith("url(") else fill,
+        spacing if spacing and LETTER_SPACING_RE.fullmatch(spacing) else None,
+        _opacity(attrs.get("fill-opacity")),
+    )
+
+
+def _collapse(runs: list[Run]) -> list[Run]:
+    """SVG's default white-space handling: drop newlines, tabs become spaces, runs of spaces
+    collapse, and the line is trimmed at both ends."""
+    out: list[Run] = []
+    previous_space = True
+    for run in runs:
+        text = re.sub(r" +", " ", run.text.replace("\n", "").replace("\r", "").replace("\t", " "))
+        if previous_space:
+            text = text.lstrip(" ")
+        if text:
+            out.append(replace(run, text=text))
+            previous_space = text.endswith(" ")
+    while out and out[-1].text.endswith(" "):
+        trimmed = out[-1].text.rstrip(" ")
+        out[-1:] = [replace(out[-1], text=trimmed)] if trimmed else []
+    return out
+
+
 def _text(element: ET.Element, attrs: dict[str, str], dx: float, dy: float, index: int) -> list[Text]:
-    if attrs.get("visibility") in ("hidden", "collapse") or attrs.get("fill") == "none":
+    if attrs.get("visibility") in ("hidden", "collapse") or paint_value(attrs.get("fill")) == "none":
         return []
     x, y = number(element.get("x")), number(element.get("y"))
-    lines: list[TextLine] = []
-    if element.text and element.text.strip():
-        lines.append(TextLine(element.text, x + dx, y + dy))
+    lines: list[tuple[float, float, list[Run]]] = [(x, y, [])]
+
+    def add(content: str | None, style: dict[str, str]) -> None:
+        if content:
+            lines[-1][2].append(_run(content, style))
+
+    add(element.text, attrs)
     for child in element:
         if local_name(child.tag) != "tspan":
+            add(child.tail, attrs)
             continue
-        x = number(child.get("x"), x) + number(child.get("dx"))
-        y = number(child.get("y"), y) + number(child.get("dy"))
-        content = "".join(child.itertext())
-        if content.strip():
-            lines.append(TextLine(content, x + dx, y + dy))
-    if not lines:
+        style = dict(attrs)
+        for key in INHERITED_ATTRIBUTES:
+            if child.get(key) is not None:
+                style[key] = child.get(key).strip()
+        # A tspan that sets its own position starts a new line; one that does not continues this one.
+        if any(child.get(key) is not None for key in ("x", "y", "dy")):
+            x = number(child.get("x"), x) + number(child.get("dx"))
+            y = number(child.get("y"), y) + number(child.get("dy"))
+            lines.append((x, y, []))
+        add("".join(child.itertext()), style)
+        add(child.tail, attrs)
+    text_lines = tuple(
+        TextLine("".join(run.text for run in runs), lx + dx, ly + dy, tuple(runs))
+        for lx, ly, runs in ((lx, ly, _collapse(runs)) for lx, ly, runs in lines) if runs
+    )
+    if not text_lines:
         return []
+    first = text_lines[0].runs[0]
     anchor = attrs.get("text-anchor", "start")
     return [Text(
         index,
-        tuple(lines),
+        text_lines,
         anchor if anchor in ("start", "middle", "end") else "start",
-        _font_family(attrs.get("font-family")),
-        number(attrs.get("font-size"), 16.0),
-        attrs.get("font-weight"),
-        attrs.get("font-style") == "italic",
-        attrs.get("fill"),
-        attrs.get("letter-spacing"),
+        first.family,
+        first.size,
+        first.weight,
+        first.italic,
+        first.fill,
+        first.letter_spacing,
     )]
 
 
@@ -841,8 +1022,12 @@ def _segment_gap(box: Box, a: Point, b: Point) -> float:
     return min([_point_box_gap(a, box), _point_box_gap(b, box)] + [_point_segment_gap(c, a, b) for c in corners])
 
 
-def classify(scene: Scene) -> Layout:
-    """Decide what every primitive is: page, mask, pill, tag, container, node, connector or free."""
+def classify(scene: Scene, budget: WorkBudget | None = None) -> Layout:
+    """Decide what every primitive is: page, mask, pill, tag, container, node, connector or free.
+
+    Each pass compares pairs of primitives, so its cost is charged to `budget` before it runs.
+    """
+    budget = budget or WorkBudget()
     canvas: Box = (0.0, 0.0, scene.width, scene.height)
     background = [s for s in scene.shapes if s.kind == "rect" and _contains_or_equal(shape_box(s), canvas)]
     painted = [s for s in background if s.paint.fill and not s.paint.fill.startswith("url(")]
@@ -857,6 +1042,7 @@ def classify(scene: Scene) -> Layout:
     }
     shapes = [s for s in shapes if id(s) not in masks]
 
+    budget.spend(len(shapes) * (2 * len(shapes) + 3 * len(scene.texts) + 2 * len(scene.strokes)))
     # Unstroked fillers painted in their host's colour (squaring off a header's rounded
     # corners, say) add nothing a draw.io user would edit.
     fillers = {
@@ -883,19 +1069,24 @@ def classify(scene: Scene) -> Layout:
 
     claimed: set[int] = set()  # text indexes with an owner
     tags: dict[int, tuple[Shape, Text]] = {}
+    endpoints = [point for stroke in scene.strokes for point in (stroke.start, stroke.end)]
     for shape in shapes:
         unfilled = shape.paint.fill == "none" or _same_color(shape.paint.fill, paper)
         if shape.kind != "rect" or not unfilled or shape.paint.stroke is None:
             continue
+        # A tag labels a filled box; an outlined box on bare paper or in an empty frame is a node.
         hosts = [o for o in shapes if o is not shape and _contains(shape_box(o), shape_box(shape))
-                 and _area(shape_box(shape)) < TAG_AREA_RATIO * _area(shape_box(o))]
+                 and _area(shape_box(shape)) < TAG_AREA_RATIO * _area(shape_box(o))
+                 and o.paint.fill != "none" and not _same_color(o.paint.fill, paper)]
         inside = [t for t in texts if _inside(text_anchor(t), shape_box(shape))]
-        if hosts and len(inside) == 1:
+        if hosts and len(inside) == 1 and not any(_touches(point, shape) for point in endpoints):
             tags[id(shape)] = (shape, inside[0])
             claimed.add(inside[0].index)
     tag_shapes = {key: value[0] for key, value in tags.items()}
     body = [s for s in shapes if id(s) not in tag_shapes]
 
+    budget.spend(len(body) * len(body) + len(tags) * len(body)
+                 + len(texts) * 2 * len(body) + len(scene.strokes) * 2 * len(body))
     container_shapes = [s for s in body if any(o is not s and _contains(shape_box(s), shape_box(o)) for o in body)]
     node_shapes = [s for s in body if s not in container_shapes]
     containers = [Container(s, [], []) for s in container_shapes]
@@ -941,6 +1132,7 @@ def classify(scene: Scene) -> Layout:
             return None
         return min(touching, key=lambda item: (_area(shape_box(item[1])), item[1].index))[0]
 
+    budget.spend(sum(len(stroke_polyline(stroke)) for stroke in scene.strokes) * len(body))
     connectors: list[Connector] = []
     for stroke in sorted(scene.strokes, key=lambda s: s.index):
         if stroke.marker_start is None and stroke.marker_end is None:
@@ -952,6 +1144,8 @@ def classify(scene: Scene) -> Layout:
                 continue
         connectors.append(Connector(stroke, attach(stroke.start), attach(stroke.end), []))
 
+    segments = sum(len(stroke_polyline(c.stroke)) for c in connectors)
+    budget.spend(sum(1 for t in texts if t.index not in claimed) * (segments + len(containers)))
     free_texts: list[Text] = []
     for text in texts:
         if text.index in claimed:
@@ -960,6 +1154,12 @@ def classify(scene: Scene) -> Layout:
         box = shape_box(pill) if pill is not None else text_box(text)
         best: tuple[float, int, Connector] | None = None
         for connector in connectors:
+            # A masked label belongs to whatever line it sits on; bare text only labels a real
+            # connection, not a loose divider, lane line or lifeline it happens to sit near.
+            stroke = connector.stroke
+            arrow = stroke.marker_start or stroke.marker_end or (connector.source and connector.target)
+            if pill is None and not arrow:
+                continue
             points = stroke_polyline(connector.stroke)
             gap = min(_segment_gap(box, a, b) for a, b in zip(points, points[1:]))
             if gap <= LABEL_DISTANCE and (best is None or (gap, connector.stroke.index) < best[:2]):
@@ -1013,16 +1213,22 @@ def _rgb(color: str) -> tuple[float, float, float, float] | None:
     return None
 
 
-def composite(color: str | None, paper: str) -> str:
-    """A solid #rrggbb for draw.io: translucent paint is composited over the paper."""
+def composite(color: str | None, paper: str, alpha: float = 1.0) -> str:
+    """A solid #rrggbb for draw.io: translucent paint (rgba, fill- or stroke-opacity) is
+    composited over the paper. Only validated paint reaches here (see paint_value)."""
     if color is None or color.strip().lower() in ("none", "transparent") or color.strip().startswith("url("):
         return "none"
     rgba = _rgb(color)
     if rgba is None:
-        return color.strip().lower()
+        if not COLOR_NAME_RE.fullmatch(color.strip()):
+            raise DrawioExportError(f"unsupported colour: {color.strip()[:80]}")
+        if alpha >= 1:
+            return color.strip().lower()
+        rgba = (0.0, 0.0, 0.0, 1.0) if color.strip().lower() == "black" else (255.0, 255.0, 255.0, 1.0)
     base = _rgb(paper) or (255, 255, 255, 1.0)
     r, g, b, a = rgba
-    mixed = (round(c * a + p * (1 - a)) for c, p in zip((r, g, b), base[:3]))
+    a *= alpha
+    mixed = (math.floor(c * a + p * (1 - a) + 0.5) for c, p in zip((r, g, b), base[:3]))
     return "#" + "".join(f"{int(c):02x}" for c in mixed)
 
 
@@ -1064,6 +1270,12 @@ def text_defaults(html: str) -> TextDefaults:
             elif name.lower() in ("color", "font-family"):
                 values[name.lower()] = value.strip()
     color = _resolve_vars(values.get("color", "#000000"), tokens)
+    try:
+        color = paint_value(color) or "#000000"
+    except DrawioExportError:
+        color = "#000000"  # inherit, initial and the like: SVG falls back to black too
+    if color in ("none", "currentcolor") or color.startswith("url("):
+        color = "#000000"
     family = _font_family(_resolve_vars(values.get("font-family", ""), tokens)) or "Helvetica"
     return TextDefaults(color, family)
 
@@ -1107,18 +1319,19 @@ class PageWriter:
         self.sequence += 1
         return f"p{self.page}-{self.sequence}"
 
-    def color(self, value: str | None) -> str:
-        return composite(value, self.layout.paper)
+    def color(self, value: str | None, alpha: float = 1.0) -> str:
+        if value is not None and value.strip().lower() == "currentcolor":
+            value = self.defaults.color
+        return composite(value, self.layout.paper, alpha)
+
+    def run_color(self, run: Run) -> str:
+        return "#000000" if run.fill is None and run.fill_opacity >= 1 else self.color(run.fill or "#000000", run.fill_opacity)
 
     def text_color(self, text: Text) -> str:
-        if text.fill is None:
-            return "#000000"
-        if text.fill.strip().lower() == "currentcolor":
-            return self.color(self.defaults.color)
-        return self.color(text.fill)
+        return self.run_color(text.lines[0].runs[0]) if text.lines[0].runs else "#000000"
 
-    def family(self, text: Text) -> str:
-        return text.family or self.defaults.family
+    def family(self, item: Text | Run) -> str:
+        return item.family or self.defaults.family
 
     def vertex(self, value: str, cell_style: str, box: Box, parent: str = "1", origin: Point = (0.0, 0.0),
                cell_id: str | None = None, connectable: bool = True) -> str:
@@ -1133,12 +1346,12 @@ class PageWriter:
 
     def paint_style(self, paint: Paint) -> dict[str, object]:
         pairs: dict[str, object] = {
-            "fillColor": self.color(paint.fill),
-            "strokeColor": self.color(paint.stroke),
+            "fillColor": self.color(paint.fill, paint.fill_opacity),
+            "strokeColor": self.color(paint.stroke, paint.stroke_opacity),
             "strokeWidth": fmt(paint.stroke_width) if paint.stroke else None,
         }
-        if paint.dash and paint.dash.strip() not in ("none", "0"):
-            pairs.update(dashed=1, dashPattern=" ".join(re.split(r"[\s,]+", paint.dash.strip())), fixDash=1)
+        if paint.dash:
+            pairs.update(dashed=1, dashPattern=paint.dash, fixDash=1)
         if paint.opacity < 1:
             pairs["opacity"] = round(paint.opacity * 100)
         return pairs
@@ -1159,9 +1372,10 @@ class PageWriter:
         return style(f"shape={_stencil(shape)}", "html=1", **paint)
 
     def text_value(self, text: Text) -> str:
-        color = self.text_color(text)
-        return "<br>".join(_span(line.text, self.family(text), text.size, color, text.weight, text.letter_spacing)
-                           for line in text.lines)
+        return "<br>".join(
+            "".join(_span(run.text, self.family(run), run.size, self.run_color(run), run.weight, run.letter_spacing)
+                    for run in line.runs)
+            for line in text.lines)
 
     def text_style(self, text: Text, background: str | None) -> str:
         align = {"start": "left", "middle": "center", "end": "right"}[text.anchor]
@@ -1376,13 +1590,16 @@ def page_xml(layout: Layout, name: str, page: int, width: float, height: float, 
 def convert(html: str, source_name: str) -> str:
     """Convert source HTML to a draw.io document string."""
     defaults = text_defaults(html)
+    spans = live_svg_spans(html)
+    css = read_document_css(html, [start for start, _ in spans])
+    budget = WorkBudget()
     pages = []
-    for index, (start, end) in enumerate(live_svg_spans(html), start=1):
+    for index, (start, end) in enumerate(spans, start=1):
         root = parse_svg(html[start:end])
-        check_supported(html, start, root, source_name)
+        check_supported(html, start, root, source_name, css, budget)
         scene = collect(root)
         name = (scene.title or "").strip() or f"Page {index}"
-        pages.append(page_xml(classify(scene), name, index, scene.width, scene.height, defaults))
+        pages.append(page_xml(classify(scene, budget), name, index, scene.width, scene.height, defaults))
     document = '<mxfile host="diagram-design">' + "".join(pages) + "</mxfile>\n"
     try:
         ET.fromstring(document)
